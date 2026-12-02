@@ -28,6 +28,13 @@ Coverage includes:
   copied. The relay imports/runs CLI help without GTK. JavaScript checks cover
   independent API selection, tab-scoped login, connection switching, offline retry
   through automatic playback, and cancelling retries on sign-out/API changes.
+  Manual-sync checks cover the actual desktop context-menu action, multi-selection,
+  its persistent server-scoped outbox, retry/deduplication, audio/artwork/local
+  lyrics availability offline, shared daily/file limits and upload-only API roles.
+  Scheduling checks cover local daytime/overnight/all-day boundaries, validation,
+  persisted batch intervals and one-time passes across restarts, and manual
+  uploads outside those windows. The remote root page retains the shared player's
+  controls and replicated theme; the desktop opens that server's player directly.
 - Real on-demand MP3 conversions from WAV, FLAC, Ogg/Vorbis, Opus, AAC/M4A and
   ADTS AAC; FFprobe confirms MP3 codec, duration, stereo and 44.1 kHz output,
   while source hashes stay unchanged. Cache tests cover shared concurrent jobs,
@@ -207,13 +214,22 @@ Use an isolated relay/profile and test music; see [RELAY.md](RELAY.md) for setup
    reload within the tab, sign out and switch APIs; old credentials, audio and
    metadata must clear. Test a subdirectory static deployment and API base path.
    Confirm a disallowed origin cannot read authenticated API data.
-5. Limit uploads to a small daily/file budget and low combined speed. Select
-   tracks and enable full sync. Confirm the catalog stays complete, limits apply
+5. Right-click one song, then multiple selected songs → Sync to remote server.
+   Verify audio, indexed covers and local lyrics arrive and remain playable while
+   the desktop is offline. Queue while disconnected, quit/restart, and reconnect;
+   selections should resume without duplicate copies or changing local playback.
+   Limit uploads to a small daily/file quota and low combined speed. Confirm the
+   catalog stays complete, limits apply
    to background uploads too, and a deferred file does not block eligible later
    files. Use multiple upload workers and confirm the combined rate/server slot
    cap. Disable full sync and check queued background work pauses.
-6. Test Sync all tracks now, then Keep all tracks synced with a newly scanned
-   track. Fill a small server cache: full sync should preserve earlier copies;
+6. Configure a daily sync window and batch interval. Outside it, right-click
+   sync and browser-demand playback should work while automatic library uploads
+   wait. Test daytime and overnight windows, a restart between batches and
+   today's quota display. Queue whole library sync, then enable Sync the library
+   automatically with a newly scanned track. Pause library sync should stop
+   queued background work while manual selections still work.
+   Fill a small server cache: full sync should preserve earlier copies;
    on-demand playback may evict idle least-recently-used copies. Clear idle
    uploads/conversions, change expiry limits, restart and inspect cleanup. Audio
    currently streaming should finish normally. Retained MP3 should play even

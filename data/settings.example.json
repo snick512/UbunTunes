@@ -87,7 +87,6 @@
   "shuffle_history_limit": 100,
   "relay_enabled": false,
   "relay_url": "",
-  "relay_web_url": "",
   "relay_upload_key": "",
   "relay_sync_all": false,
   "relay_upload_workers": 1,
@@ -96,5 +95,9 @@
   "relay_max_upload_mb": 128,
   "relay_metadata_seconds": 60,
   "remote_allowed_origins": [],
-  "remote_public_url": ""
+  "remote_public_url": "",
+  "relay_schedule_enabled": false,
+  "relay_schedule_start": "00:00",
+  "relay_schedule_end": "00:00",
+  "relay_sync_interval_minutes": 0
 }

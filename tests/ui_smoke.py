@@ -103,6 +103,16 @@ class Smoke(Application):
             assert form.fields["remote_transcode_mode"][0].get_active_id() == "auto"
             assert form.fields["remote_transcode_cache_mb"][0].get_value_as_int() == 1024
             assert form.fields["remote_transcode_cache_days"][0].get_value_as_int() == 30
+            assert not form.fields["relay_enabled"][0].get_active()
+            assert not form.fields["relay_upload_key"][0].get_visibility()
+            form.fields["relay_schedule_enabled"][0].set_active(True)
+            form.fields["relay_schedule_start"][0].set_text("22:00")
+            form.fields["relay_schedule_end"][0].set_text("06:00")
+            form.fields["relay_sync_interval_minutes"][0].set_value(30)
+            assert form.apply()
+            assert self.settings.data["relay_schedule_start"] == "22:00"
+            assert self.settings.data["relay_sync_interval_minutes"] == 30
+            assert not self.relay.publisher
             assert not self.jobs.scanning
             assert self.db.count() == 0
             form.select_page("Shortcuts")

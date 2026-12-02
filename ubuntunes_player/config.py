@@ -72,7 +72,7 @@ def normalize(data):
     result = deepcopy(DEFAULTS)
     result.update(deepcopy(data))
     for retired in ("watch_enabled", "rescan_seconds", "audio_effects", "download_directory",
-                    "yt_dlp_path", "youtube_audio_format", "youtube_js_runtime"):
+                    "yt_dlp_path", "youtube_audio_format", "youtube_js_runtime", "relay_web_url"):
         result.pop(retired, None)
     if type(result["version"]) is not int or result["version"] != 1:
         raise ValueError("Unsupported settings version. Expected version 1.")

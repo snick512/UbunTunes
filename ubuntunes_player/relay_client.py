@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import threading
 import time
@@ -16,6 +17,7 @@ from .config import atomic_write
 from .database import Database, Query, Track
 from .library import Cancelled
 from .relay_protocol import RELAY_DEFAULTS, catalog_record, digest
+from .relay_sync import UploadQueue, window_open
 from .relay_transport import RelayError, RelayTransport
 
 
@@ -52,6 +54,10 @@ class TransferBudget:
                 self.data["bytes"] = max(0, self.data["bytes"]-size)
                 self._save()
 
+    def used(self):
+        with self.lock:
+            return self.data["bytes"] if self.data.get("day") == datetime.now(timezone.utc).date().isoformat() else 0
+
     def throttle(self, size, rate, cancel):
         if cancel.is_set():
             raise Cancelled("Relay upload cancelled")
@@ -66,10 +72,13 @@ class TransferBudget:
 
 
 class Publisher:
-    def __init__(self, paths, options, providers, budget, transport, status, system_light=False):
+    def __init__(self, paths, options, providers, budget, transport, status, system_light=False, clock=None):
         self.paths, self.options, self.providers = paths, deepcopy(options), providers
         self.budget, self.transport = budget, transport
         self.source = budget.data["source"]
+        self.outbox = UploadQueue(paths.database.parent / "relay-upload.sqlite3")
+        self.server_url = options["relay_url"]
+        self.clock = clock or time.time
         self.cancel = threading.Event()
         self.status = lambda message: status(message) if not self.cancel.is_set() else None
         self.wake = threading.Event()
@@ -79,10 +88,38 @@ class Publisher:
         self.digest = ""
         self.last_catalog = 0
         self.force_catalog = True
-        self.full_once = False
         self.caps = {}
         self.system_light = system_light
         self.last_error = ""
+
+    @property
+    def full_once(self):
+        return self.outbox.full_requested(self.server_url)
+
+    @full_once.setter
+    def full_once(self, enabled):
+        self.outbox.request_full(self.server_url, enabled)
+
+    def queue_tracks(self, ids):
+        count = self.outbox.add(self.server_url, ids)
+        self.force_catalog = True
+        self.wake.set()
+        return count
+
+    def _send_selected(self):
+        entries = self.outbox.batch(self.server_url)
+        if not entries:
+            return
+        with Database(self.paths.database, read_only=True) as db:
+            ids = [identity for identity, _ in entries if db.track(identity) is not None]
+        if ids:
+            try:
+                self.transport.json("/uplink/queue", {"source": self.source, "ids": ids})
+            except RelayError as error:
+                if error.status in (404, 409):
+                    self.force_catalog = True
+                raise
+        self.outbox.acknowledge(self.server_url, entries)
 
     def _theme(self):
         colors = palette(self.options, self.system_light)
@@ -191,24 +228,39 @@ class Publisher:
     def tick(self):
         if self.force_catalog or time.monotonic()-self.last_catalog >= self.options["relay_metadata_seconds"]:
             self.sync_catalog()
+        self._send_selected()
         with self.lock:
             self.pending = {key: future for key, future in self.pending.items() if not future.done()}
             slots = max(0, self.options["relay_upload_workers"]-len(self.pending))
-        response = self.transport.json("/uplink/poll", {"source": self.source, "limit": slots,
-                                      "full": self.options["relay_sync_all"] or self.full_once})
+        now = self.clock()
+        in_window = window_open(self.options, datetime.fromtimestamp(now).astimezone())
+        next_batch = self.outbox.next_batch(self.server_url)
+        interval = self.options["relay_sync_interval_minutes"]*60
+        wanted = self.options["relay_sync_all"] or self.full_once
+        full = bool(wanted and in_window and (not interval or now >= next_batch))
+        response = self.transport.json("/uplink/poll", {"source": self.source, "limit": slots, "full": full})
         self.caps = response
         if response.get("catalog_digest") != self.digest:
             self.force_catalog = True
-        if response.get("tracks") == response.get("uploaded"):
+        if self.full_once and response.get("tracks") == response.get("uploaded"):
             self.full_once = False
         with self.lock:
+            background_started = False
             for job in response.get("jobs", []):
                 key = (job["id"], job["kind"], job["revision"])
                 if key not in self.pending and not self.cancel.is_set():
                     self.pending[key] = self.executor.submit(self.upload, job)
+                    background_started = background_started or job.get("bulk", False)
             active = len(self.pending)
+        if background_started and interval:
+            self.outbox.defer(self.server_url, interval, now)
+        paused = ""
+        if wanted and not in_window:
+            paused = f" · automatic sync waits for {self.options['relay_schedule_start']}–{self.options['relay_schedule_end']} local time"
+        elif wanted and interval and now < next_batch:
+            paused = f" · next automatic batch in {max(1, int((next_batch-now+59)//60))} min"
         self.status(f"Relay connected · {response.get('tracks', 0):,} catalog songs · "
-                    f"{response.get('uploaded', 0):,} audio copies · {active:,} transfers"+
+                    f"{response.get('uploaded', 0):,} audio copies · {active:,} transfers"+paused+
                     ("\n"+self.last_error if self.last_error else ""))
 
     def run(self):
@@ -252,7 +304,9 @@ class RelayClient:
                             {key: options[key] for key in (*APPEARANCE_DEFAULTS, "theme", "accent", "show_lyrics", "online_lyrics", "lyrics_url", "contact")}, system_light))
         if signature == self.signature:
             return
-        full = bool(self.publisher and self.publisher.full_once and self.publisher.options["relay_url"] == options["relay_url"])
+        schedule_changed = bool(self.publisher and self.publisher.options["relay_url"] == options["relay_url"] and
+            any(self.publisher.options[key] != options[key] for key in
+                ("relay_schedule_enabled", "relay_schedule_start", "relay_schedule_end", "relay_sync_interval_minutes")))
         self.close()
         self.signature = signature
         if not options["relay_enabled"]:
@@ -261,11 +315,16 @@ class RelayClient:
         try:
             self.budget = self.budget or TransferBudget(self.paths.settings.parent / "relay-state.json")
             transport = self.transport_factory(options["relay_url"], options["relay_upload_key"])
-        except (OSError, ValueError):
+            self.publisher = Publisher(self.paths, options, self.providers, self.budget, transport, self._status, system_light)
+            if schedule_changed:
+                self.publisher.outbox.defer(options["relay_url"], 0, now=0)
+        except (OSError, ValueError, sqlite3.Error):
+            if self.publisher:
+                self.publisher.close()
+                self.publisher = None
+            self.signature = None
             self.status = "The relay could not open its profile state. Check the configuration folder and relay URL."
             return
-        self.publisher = Publisher(self.paths, options, self.providers, self.budget, transport, self._status, system_light)
-        self.publisher.full_once = full
         self.status = "Connecting to the relay and replicating the library…"
         self.thread = threading.Thread(target=self.publisher.run, name="ubuntunes-relay", daemon=True)
         self.thread.start()
@@ -273,8 +332,30 @@ class RelayClient:
     def sync(self, full=False):
         if self.publisher:
             self.publisher.force_catalog = True
-            self.publisher.full_once = full or self.publisher.full_once
+            if full:
+                self.publisher.full_once = True
             self.publisher.wake.set()
+
+    def queue_tracks(self, ids):
+        if not self.publisher:
+            raise ValueError("Enable remote library sync in Settings → Remote before syncing songs.")
+        return self.publisher.queue_tracks(ids)
+
+    def pause_library(self):
+        if self.publisher:
+            self.publisher.full_once = False
+            self.publisher.options["relay_sync_all"] = False
+            self.publisher.wake.set()
+
+    def progress(self):
+        if not self.publisher:
+            return ""
+        publisher = self.publisher
+        used = self.budget.used()/1024**2
+        limit = publisher.options["relay_daily_mb"]
+        quota = f"{limit:,} MiB" if limit else "unlimited"
+        queued = publisher.outbox.count(publisher.server_url)
+        return f"Today: {used:,.1f} MiB / {quota} · resets at midnight UTC · {queued:,} selections waiting to be sent"
 
     def close(self):
         if self.publisher:

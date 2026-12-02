@@ -1,7 +1,7 @@
 """Settings dashboard; the only place that initiates a library scan."""
 from copy import deepcopy
 from pathlib import Path
-from urllib.parse import urlencode
+import sqlite3
 
 from .config import normalize
 from .appearance import APPEARANCE_DEFAULTS
@@ -420,31 +420,37 @@ class Preferences(Gtk.Dialog):
         self.clear_transcodes_button = button(text="Clear transcoded cache", action=self.clear_transcoded_cache)
         page.pack_start(self.clear_transcodes_button, False, False, 0)
         page.pack_start(Gtk.Separator(), False, False, 4)
-        page.pack_start(text_label("Outbound relay · no desktop port required", "subtitle"), False, False, 0)
-        page.pack_start(text_label("Connect to a deployed UbunTunes Python relay. Your catalog is replicated automatically; requested songs upload in the background. The relay streams and transcodes them for browsers.", "muted", True), False, False, 0)
-        self._switch(page, "Enable outbound relay", "relay_enabled")
-        self._entry(page, "Relay API URL", "relay_url").set_placeholder_text("https://music.example.com")
-        self._entry(page, "Separate web-player URL (optional)", "relay_web_url").set_placeholder_text("https://player.example.com")
-        key = self._entry(page, "Desktop upload key (from the relay configuration)", "relay_upload_key")
+        page.pack_start(text_label("Remote library sync · outbound relay", "subtitle"), False, False, 0)
+        page.pack_start(text_label("Connect your remote UbunTunes server once, then right-click any song or selection → Sync to remote server. The server hosts its own UbunTunes web player with your colors, playlists and playback controls. No incoming desktop port is needed.", "muted", True), False, False, 0)
+        self._switch(page, "Enable remote library sync", "relay_enabled")
+        self._entry(page, "Remote server URL", "relay_url").set_placeholder_text("https://music.example.com")
+        key = self._entry(page, "Desktop upload key (from the server configuration)", "relay_upload_key")
         key.set_visibility(False)
         key.set_input_purpose(Gtk.InputPurpose.PASSWORD)
-        self._switch(page, "Keep all tracks synced (otherwise upload on demand)", "relay_sync_all")
+        page.pack_start(text_label("Automatic library sync", "subtitle"), False, False, 0)
+        self._switch(page, "Sync the library automatically, including new tracks", "relay_sync_all")
+        self._switch(page, "Use a daily time window for library sync", "relay_schedule_enabled")
+        self._entry(page, "Start time (local, 24-hour HH:MM)", "relay_schedule_start")
+        self._entry(page, "End time (local, 24-hour HH:MM)", "relay_schedule_end")
         for name, setting, lower, upper in (("Parallel uploads", "relay_upload_workers", 1, 3),
             ("Combined upload rate (KiB/s; 0 = unlimited)", "relay_upload_kbps", 0, 1048576),
-            ("Daily upload budget (MiB; 0 = unlimited)", "relay_daily_mb", 0, 1048576),
+            ("Daily upload quota (MiB; 0 = unlimited)", "relay_daily_mb", 0, 1048576),
             ("Maximum single audio upload (MiB)", "relay_max_upload_mb", 1, 2048),
+            ("Automatic batch interval (minutes; 0 = continuous)", "relay_sync_interval_minutes", 0, 1440),
             ("Catalog refresh interval (seconds)", "relay_metadata_seconds", 15, 3600)):
             spin = accessible(Gtk.SpinButton.new_with_range(lower, upper, 1), name)
             spin.set_numeric(True)
             spin.set_value(self.draft[setting])
             self.fields[setting] = (spin, "integer")
             self._row(page, name, spin)
+        page.pack_start(text_label("A window can span midnight, for example 22:00–06:00; equal times allow all day. Spacing spreads library uploads over time. Right-click selections and web playback requests can upload at any time; all uploads share your daily quota, speed and file-size limits. Transfers already underway may finish after the window closes.", "muted", True), False, False, 0)
         self.relay_status = text_label("", "muted", True)
         self.relay_status.set_max_width_chars(65)
         page.pack_start(self.relay_status, False, False, 0)
         page.pack_start(button(text="Sync catalog now", action=lambda: self.sync_relay(False)), False, False, 0)
-        page.pack_start(button(text="Sync all tracks now", action=lambda: self.sync_relay(True)), False, False, 0)
-        page.pack_start(button(text="Open relay web player", action=self.open_relay_web), False, False, 0)
+        page.pack_start(button(text="Queue whole library sync", action=lambda: self.sync_relay(True)), False, False, 0)
+        page.pack_start(button(text="Pause library sync", action=self.pause_relay_sync), False, False, 0)
+        page.pack_start(button(text="Open remote web player", action=self.open_relay_web), False, False, 0)
         page.pack_start(text_label("Upload limits apply to full sync too. The daily budget resets at midnight UTC. The desktop must be open for uncached requests; uploaded or retained converted songs can play while it is offline. Browser login credentials are separate from the desktop upload key.", "muted", True), False, False, 0)
         page.pack_start(Gtk.Separator(), False, False, 4)
         page.pack_start(text_label("Separately hosted web players", "subtitle"), False, False, 0)
@@ -463,21 +469,36 @@ class Preferences(Gtk.Dialog):
 
     def update_relay_status(self):
         relay = getattr(self.app, "relay", None)
-        self.relay_status.set_text(relay.status if relay else "Relay is off.")
+        try:
+            detail = relay.progress() if relay and hasattr(relay, "progress") else ""
+        except (OSError, ValueError, sqlite3.Error):
+            detail = "Sync progress is temporarily unavailable."
+        self.relay_status.set_text((relay.status if relay else "Relay is off.")+("\n"+detail if detail else ""))
         return True
 
     def sync_relay(self, full):
         if self.apply() and self.app.relay:
-            self.app.relay.sync(full)
+            try:
+                self.app.relay.sync(full)
+            except (OSError, sqlite3.Error, ValueError) as error:
+                self.error_label.set_text(str(error))
+            self.update_relay_status()
+
+    def pause_relay_sync(self):
+        self.fields["relay_sync_all"][0].set_active(False)
+        if self.apply() and self.app.relay:
+            try:
+                self.app.relay.pause_library()
+            except (OSError, sqlite3.Error, ValueError) as error:
+                self.error_label.set_text(str(error))
             self.update_relay_status()
 
     def open_relay_web(self):
         if not self.apply():
             return
         api = self.app.settings.data["relay_url"]
-        web = self.app.settings.data["relay_web_url"] or api
-        if web and api:
-            self.player_window.open_uri(web+"?"+urlencode({"api": api}))
+        if api:
+            self.player_window.open_uri(api.rstrip("/")+"/")
 
     def update_remote_status(self):
         remote = self.app.remote

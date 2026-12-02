@@ -30,6 +30,7 @@ Play an entire album as it was intended, create your own listening queue, or red
 - **Albums stay albums:** different releases and editions remain separate, and multi-disc albums retain their disc and track order.
 - **A player that stays out of the way:** compact floating controls, searchable collections, album artwork and lyrics that disappear when unavailable.
 - **Listen anywhere on your trusted network:** enable the optional web player to stream your collection to another computer, phone or tablet. On-demand FFmpeg conversion helps browsers play formats they cannot handle natively.
+- **Sync to your remote player:** right-click songs to upload them to your own relay server, or schedule library syncing with daily quotas and upload limits. The relay hosts the same UbunTunes web player without an incoming desktop port.
 - **Make it your own:** customize colors, fonts, themes, columns, keyboard shortcuts, playlists and track metadata.
 - **Local by design:** listening history and optional usage counters stay on your computer. Online artwork and lyrics lookups are optional and disabled initially.
 
@@ -267,6 +268,17 @@ presented as the source's original bit depth.
 
 ### Remote web player
 
+For a remote server with its own web player, use **Settings → Remote → Remote
+library sync**. Enter the server HTTPS URL and desktop upload key, enable it,
+then right-click any song or selection → **Sync to remote server**. Manual
+selections, indexed covers and local lyrics queue immediately and survive
+connection failures/restarts. Choose a daily local-time window and automatic
+batch interval to spread library syncing over time, with a shared daily quota,
+upload speed and per-file limit. **Open remote web player** opens the server's
+own player with matching colors, playlists, shuffle/repeat, lyrics and phone
+media controls. See [RELAY.md](RELAY.md) for setup and scheduling. The direct
+local-server option below remains independently available.
+
 Open **Settings → Remote**, enable **Remote web player**, choose a port
 (1024–65535, default **8765**), and click **Apply**. **Open web player** opens
 the local browser page. The same section shows this computer's available
@@ -417,6 +429,8 @@ Locations honor `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, and `XDG_CACHE_HOME`:
 | Data | Default path |
 | --- | --- |
 | Preferences | `~/.config/ubuntunes/settings.json` |
+| Relay publisher identity and daily budget | `~/.config/ubuntunes/relay-state.json` |
+| Pending remote selections and scheduled batches | `~/.local/share/ubuntunes/relay-upload.sqlite3` |
 | Library, playlists, queue, counters | `~/.local/share/ubuntunes/library.sqlite3` |
 | Artwork/lyrics cache and rotating diagnostic log | `~/.cache/ubuntunes/` |
 
@@ -520,6 +534,10 @@ is required to run UbunTunes.
 | `mpris.py` | Desktop media control over D-Bus |
 | `remote.py`, `remote_auth.py`, `remote_web/` | Optional HTTP music streaming, session login, and minimal browser player |
 | `transcode.py` | On-demand FFmpeg MP3 copies, shared jobs, cancellation, and size/age cache cleanup |
+| `relay.py`, `relay_store.py` | Headless relay API, owner dashboard, replicated catalog and bounded uploads |
+| `relay_client.py`, `relay_transport.py`, `relay_protocol.py` | Outbound desktop sync, transfer budgets, HTTPS and catalog validation |
+| `relay_sync.py` | Durable selected-song outbox, scheduled passes and local-time sync windows |
+| `web_export.py` | Optional independently hostable static player |
 | `gtk.py`, `theme.py` | Native widgets, accessibility, and themes |
 | `ui.py`, `preferences.py`, `help.py` | Player, settings dashboard, and Help |
 | `__main__.py` | Launching and read-only CLI utilities |

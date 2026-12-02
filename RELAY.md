@@ -1,13 +1,17 @@
-# UbunTunes outbound relay
+# UbunTunes remote library sync
 
 Use the relay when your desktop cannot accept incoming connections, including
 behind carrier-grade NAT. The desktop makes outbound HTTPS requests to a Python
-server on your chosen domain. Your phone connects to that server. One relay
-instance serves one desktop profile; it is not a multi-account hosting platform.
+server on your chosen domain. That server hosts its **own web player** at its
+root URL, using the same HTML/CSS/JavaScript player as desktop Remote: your colors,
+library, playlists, shuffle/repeat, lyrics popup, artwork and phone media controls.
+One relay instance serves one desktop profile.
 
 The indexed catalog, album identities, playlists, favorites and desktop colors
 replicate first. Browsers can search the entire catalog before audio is uploaded.
-Selecting an uncached song queues a desktop upload. The server then prepares
+Right-click songs on the desktop to sync them immediately, or schedule library
+uploads over time. Selecting an uncached song in the web player can also request
+a desktop upload. The server then prepares
 compatible audio and serves it to the browser, including byte-range seeking.
 Cached audio plays without the desktop; uncached songs need UbunTunes open and
 the source drive connected. Interrupted connections reconnect automatically.
@@ -54,13 +58,17 @@ public/static web roots. The Python listener itself does not terminate TLS.
 
 ## Connect the desktop once
 
-Open **Settings → Remote → Outbound relay**:
+Open **Settings → Remote → Remote library sync**:
 
-1. Enter `https://music.example.com` as the **Relay API URL**.
+1. Enter `https://music.example.com` as the **Remote server URL**.
 2. Copy `upload_key` from the private server configuration into **Desktop upload
    key**. Keep the owner key on the server/operator side.
-3. Enable **outbound relay**, review transfer limits and Apply.
-4. Choose **Open relay web player**, then sign in with the listener credentials.
+3. Enable **remote library sync**, review the daily quota and upload limits, and Apply.
+4. Choose **Open remote web player**, then sign in with the listener credentials.
+
+The Open button goes straight to `https://music.example.com/`. A second web host,
+static export, API selection or CORS configuration is not needed for this setup.
+Upgrade the desktop and remote Python package together to use manual sync.
 
 The direct **Remote web player** switch can stay off. Catalog synchronization,
 reconnects, browser-demand uploads and server conversion work in the background.
@@ -68,19 +76,64 @@ Changes to existing indexed metadata/playlists replicate on the next catalog
 refresh; open web players refresh browsing on their next 15-second connection
 check. New music must first be added through the existing explicit library scan.
 
-**Sync catalog now** requests an immediate metadata refresh. **Sync all tracks
-now** starts a one-time background audio sync. **Keep all tracks synced** also
-sends future additions automatically. Both full-sync options honor the same
-limits, and requested playback takes priority over queued background transfers.
-Disabling persistent full sync pauses its queued background work; transfers
-already underway may finish. Disable the relay to stop all desktop transfers.
+## Sync selected songs at any time
+
+In the desktop song list, right-click a song and choose **Sync to remote server**.
+For multiple songs, select them with Ctrl/Shift, then use the same action. It is
+also available from the keyboard context menu (Menu or Shift+F10).
+
+Selections queue immediately, even outside the automatic sync window. They
+include the original audio, indexed artwork and local lyrics when present. The
+existing catalog supplies titles, artists, albums and playlists. Already uploaded
+copies are reused. Pending selections survive network failures and desktop
+restarts in a private SQLite outbox, scoped to the selected server. Once accepted,
+the remote server keeps the request until the desktop uploads it successfully.
+Changing servers does not send the old server's pending selections to the new one.
+
+The daily quota, upload speed, file-size and server storage limits still apply to
+manual uploads. A deferred selection retries automatically when allowed; choosing
+Sync again requests an immediate retry without bypassing those limits. The
+desktop status confirms how many songs were queued. Settings shows connection
+status, current transfers and today's reserved/sent upload usage.
+
+## Schedule library uploads over time
+
+Enable **Sync the library automatically, including new tracks** to copy the
+library gradually and keep future indexed additions synced. Alternatively,
+**Queue whole library sync** requests one complete pass; that request persists
+across desktop restarts and ends when all audio copies are present remotely.
+
+Set **Use a daily time window for library sync**, then enter local 24-hour start
+and end times. `22:00`–`06:00` permits overnight syncing. The start is included
+and the end excluded; equal times allow all day. Turn the window off for any time.
+The window uses the desktop's local clock, including its daylight-saving changes.
+
+Set **Automatic batch interval** to space the starts of background batches, such
+as one batch every 30 minutes. A batch uses the configured free upload slots;
+**0** allows continuous background uploading. The next-batch time survives
+restarts. Changing the schedule applies the new choices immediately. Combine
+this interval and window with a daily quota to spread a larger library across
+several days; there is no guaranteed completion date when limits or availability
+prevent uploads.
+
+Manual selections and web playback requests take priority and work outside the
+window and interval. Catalog updates and reconnects continue at all times.
+Transfers already underway may finish after the window closes. Disable automatic
+sync to pause its queued background work. A one-time whole-library pass also
+uses the window/interval; **Pause library sync** pauses that pass and automatic
+sync together. Disable remote library sync to stop all desktop transfers.
+
+**Sync catalog now** requests only an immediate metadata refresh. New files still
+require the existing explicit desktop library scan before they can sync.
 
 | Desktop control | Default | Meaning |
 | --- | --- | --- |
 | Parallel uploads | 1 | Up to 3, also restricted by server slots |
 | Combined upload rate | 1,024 KiB/s | Shared across transfers; 0 means unlimited |
-| Daily upload budget | 1,024 MiB | Audio, artwork and lyric payloads; 0 means unlimited |
+| Daily upload quota | 1,024 MiB | Audio, artwork and lyric payloads; 0 means unlimited |
 | Maximum single audio upload | 128 MiB | Also restricted by the server file/storage limits |
+| Daily sync window | Off | Applies to background library sync; local HH:MM |
+| Automatic batch interval | 0 minutes | Continuous by default; up to 1,440 minutes between batch starts |
 | Catalog refresh | 60 seconds | 15–3,600 seconds; heartbeat/upload checks run separately |
 
 The daily budget reserves a whole file before uploading it and refunds unsent
@@ -90,7 +143,9 @@ Catalog/control requests do not count toward this payload budget. Server network
 traffic can be larger because listeners download audio independently. Limited or
 unavailable files retain their catalog entries and are retried later.
 
-## Host the web player independently
+## Optional independent web hosting
+
+The remote server already serves its own player; this is an advanced alternative.
 
 Export only public browser assets:
 
@@ -112,8 +167,7 @@ accepted. You can also supply `--web-origin https://player.example.com` during
 initialization. The backend handles CORS and authentication; the static host needs
 no database or special server code.
 
-In desktop Settings → Remote, set **Separate web-player URL** to that page. The
-Open button includes the selected API URL automatically. Browser users can also
+Visit the exported page directly. Browser users can
 choose **Connection**, enter another API URL, and sign into that server. A public
 `?api=https%3A%2F%2Fmusic.example.com` page parameter overrides the default, and
 `client-config.js` supplies a deployment default. API URLs must omit credentials,
@@ -175,7 +229,9 @@ settings; bind/public URL and key rotation require a server restart. Back up the
 private config and data directory while stopped (or use a consistent SQLite
 backup). On the desktop, preserve `relay-state.json` beside `settings.json` along
 with the library database: it contains the stable publisher identity and budget.
-A different profile cannot silently replace the bound catalog. To use a new
+Also preserve `relay-upload.sqlite3` beside the desktop library database: it holds
+pending selections and the next scheduled batch/one-time pass. A different profile
+cannot silently replace the bound catalog. To use a new
 profile, provision a separate empty relay/data directory and new credentials.
 
 ## Troubleshooting
@@ -193,8 +249,8 @@ profile, provision a separate empty relay/data directory and new credentials.
 - **Large/slow upload fails at the proxy:** align its body limit with the server
   maximum and allow long request/read timeouts; disable upload request buffering.
 - **Storage full during full sync:** increase the source cap or clear idle copies;
-  the desktop retries limit failures periodically. Turn off Keep all tracks synced
-  before clearing if you do not want those copies uploaded again.
+  the desktop retries limit failures periodically. Use Pause library sync before
+  clearing if you do not want background sync to upload those copies again.
 
 This checkout supplies the server and static player. A domain, hosting, TLS and
 running service must be provided by the operator; no public UbunTunes service is

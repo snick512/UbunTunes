@@ -103,6 +103,11 @@ class RelayHandler(_Handler):
             pass
 
     def _get(self):
+        if self.route == "/client-config.js":
+            # The relay's own player also works behind a reverse-proxy URL prefix.
+            config = "globalThis.UBUNTUNES_CONFIG = "+json.dumps({"apiUrl": self.server.settings["public_url"]})+";\n"
+            self._bytes(config.encode(), "text/javascript; charset=utf-8")
+            return
         if self.route in ("/admin.html", "/admin.js"):
             name = self.route[1:]
             self._bytes((ASSETS / name).read_bytes(), "text/html; charset=utf-8" if name.endswith("html") else "text/javascript; charset=utf-8")
@@ -154,6 +159,8 @@ class RelayHandler(_Handler):
                 data = self._json_body()
                 if self.route == "/uplink/poll":
                     result = self.server.store.heartbeat(data.get("source"), data.get("full") is True, data.get("limit", 1))
+                elif self.route == "/uplink/queue":
+                    result = self.server.store.queue_tracks(data.get("source"), data.get("ids"))
                 elif self.route == "/uplink/catalog/begin":
                     result = self.server.store.begin(data.get("source"), data.get("snapshot"))
                 elif self.route == "/uplink/catalog/batch":

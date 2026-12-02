@@ -193,6 +193,23 @@ class RelayStore:
             self.changed.notify_all()
             return ready
 
+    def queue_tracks(self, source, ids):
+        if (not isinstance(ids, list) or len(ids) > 200
+                or any(type(identity) is not int or not 1 <= identity <= 2**53-1 for identity in ids)):
+            raise StoreError("Queue at most 200 indexed songs per request.")
+        with self.changed, self.db() as db, db:
+            self._publisher(db, source)
+            for identity in dict.fromkeys(ids):
+                record, _, _ = self._record(db, identity)
+                # A manual sync includes local artwork and lyrics for later offline use.
+                kinds = ["audio"] + (["art"] if record["art_revision"] else []) + (["lyrics"] if record["has_lyrics"] else [])
+                for kind in kinds:
+                    self._enqueue(db, identity, kind)
+                    db.execute("UPDATE relay_requests SET status='queued',retry_at=0,error='' "
+                               "WHERE track_id=? AND kind=? AND status='error'", (identity, kind))
+            self.changed.notify_all()
+        return {"ok": True, "queued": len(set(ids))}
+
     def heartbeat(self, source, full=False, limit=1):
         with self.changed, self.db() as db, db:
             self._publisher(db, source)

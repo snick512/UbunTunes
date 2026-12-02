@@ -16,6 +16,45 @@ from test_player import FakeBackend
 
 
 class NativeContractTests(Case):
+    def test_song_context_menu_queues_the_selection_for_remote_sync_without_playback(self):
+        songs = [self.track("remote"+str(index)) for index in range(2)]
+        queued, statuses, errors, actions = [], [], [], {}
+        relay = SimpleNamespace(queue_tracks=lambda ids: (queued.append(ids) or len(ids)))
+        app = SimpleNamespace(db=self.db, settings=SimpleNamespace(data={"relay_enabled": True}), relay=relay)
+        owner = SimpleNamespace(app=app, query=Query("library"),
+            _selected=lambda: [(song.id, index) for index, song in enumerate(songs)],
+            menu_item=lambda menu, label, callback: actions.update({label: callback}),
+            popup=lambda *args: None, status=statuses.append, error=errors.append)
+        owner.sync_remote_tracks = lambda ids: Window.sync_remote_tracks(owner, ids)
+        class Menu:
+            def append(self, item):
+                pass
+        fake_gtk = SimpleNamespace(Menu=Menu, SeparatorMenuItem=lambda: None,
+            MenuItem=lambda **kwargs: SimpleNamespace(set_submenu=lambda menu: None))
+        with patch("ubuntunes_player.ui.Gtk", fake_gtk):
+            self.assertTrue(Window._track_context(owner, None, None))
+        actions["Sync to remote server"]()
+        self.assertEqual(queued, [[song.id for song in songs]])
+        self.assertEqual(errors, [])
+        self.assertIn("2 songs", statuses[-1])
+
+    def test_manual_sync_opens_remote_settings_when_not_enabled(self):
+        opened, statuses = [], []
+        owner = SimpleNamespace(app=SimpleNamespace(relay=None, settings=SimpleNamespace(data={"relay_enabled": False})),
+            open_settings=opened.append, status=statuses.append)
+        Window.sync_remote_tracks(owner, [1])
+        self.assertEqual(opened, ["Remote"])
+        self.assertIn("Enable remote library sync", statuses[0])
+
+    def test_relay_player_opens_its_own_server_including_a_url_prefix(self):
+        from ubuntunes_player.preferences import Preferences
+        opened = []
+        owner = SimpleNamespace(app=SimpleNamespace(settings=SimpleNamespace(data={
+            "relay_url": "https://music.example.test/ubuntunes", "relay_web_url": "https://old-player.example.test"})),
+            apply=lambda: True, player_window=SimpleNamespace(open_uri=opened.append))
+        Preferences.open_relay_web(owner)
+        self.assertEqual(opened, ["https://music.example.test/ubuntunes/"])
+
     def test_playing_links_open_the_artist_and_exact_album_without_changing_playback(self):
         track = self.track("Title <& friends>", artist="Guest artist", album_artist="Album artist", album="Album")
         opened = []

@@ -8,9 +8,11 @@ from urllib.parse import urlsplit, urlunsplit
 
 
 RELAY_DEFAULTS = {
-    "relay_enabled": False, "relay_url": "", "relay_web_url": "", "relay_upload_key": "",
+    "relay_enabled": False, "relay_url": "", "relay_upload_key": "",
     "relay_sync_all": False, "relay_upload_workers": 1, "relay_upload_kbps": 1024,
     "relay_daily_mb": 1024, "relay_max_upload_mb": 128, "relay_metadata_seconds": 60,
+    "relay_schedule_enabled": False, "relay_schedule_start": "00:00", "relay_schedule_end": "00:00",
+    "relay_sync_interval_minutes": 0,
     "remote_allowed_origins": [], "remote_public_url": "",
 }
 HASH = re.compile(r"[0-9a-f]{64}")
@@ -52,11 +54,10 @@ def api_url(value, *, secure=False, empty=True, origin=False):
 
 
 def validate_relay(options):
-    for key in ("relay_enabled", "relay_sync_all"):
+    for key in ("relay_enabled", "relay_sync_all", "relay_schedule_enabled"):
         if type(options[key]) is not bool:
             raise ValueError(f"{key} must be true or false.")
     options["relay_url"] = api_url(options["relay_url"], secure=True)
-    options["relay_web_url"] = api_url(options["relay_web_url"])
     options["remote_public_url"] = api_url(options["remote_public_url"])
     key = options["relay_upload_key"]
     if not isinstance(key, str) or len(key) > 256 or any(c.isspace() or ord(c) < 32 for c in key):
@@ -65,9 +66,12 @@ def validate_relay(options):
         raise ValueError("Enter the relay API URL and its desktop upload key before enabling the relay.")
     for name, lower, upper in (("relay_upload_workers", 1, 3), ("relay_upload_kbps", 0, 1048576),
                               ("relay_daily_mb", 0, 1048576), ("relay_max_upload_mb", 1, 2048),
-                              ("relay_metadata_seconds", 15, 3600)):
+                              ("relay_metadata_seconds", 15, 3600), ("relay_sync_interval_minutes", 0, 1440)):
         if type(options[name]) is not int or not lower <= options[name] <= upper:
             raise ValueError(f"{name} must be an integer between {lower} and {upper}.")
+    for key in ("relay_schedule_start", "relay_schedule_end"):
+        if not isinstance(options[key], str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", options[key]):
+            raise ValueError("Relay sync times must use 24-hour HH:MM, such as 22:00 or 06:30.")
     origins = options["remote_allowed_origins"]
     if not isinstance(origins, list) or len(origins) > 32:
         raise ValueError("Specify up to 32 allowed web-player origins.")

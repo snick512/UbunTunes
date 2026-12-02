@@ -131,8 +131,14 @@ python3 -m ubuntunes_player.relay --init --config /private/path/relay.json \
 python3 -m ubuntunes_player.relay --config /private/path/relay.json
 ```
 
-The installed `ubuntunes-relay` launcher supports the same arguments. For a
-separate static host, export the browser player:
+The installed `ubuntunes-relay` launcher supports the same arguments. The relay
+already hosts its own UbunTunes web player at its public URL. Connect it in
+Settings → Remote, then right-click desktop songs → Sync to remote server.
+Configure daily time windows, batch intervals, quota and upload limits there for
+gradual library uploads. Upgrade the remote package alongside the desktop for
+manual-queue API support.
+
+For an optional separate static host, export the browser player:
 
 ```sh
 python3 -m ubuntunes_player.web_export --output build/web-player \

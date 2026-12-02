@@ -965,6 +965,7 @@ class Window(Gtk.ApplicationWindow):
         self.menu_item(menu, "Play", lambda: self.app.player.start(position) if self.query.view == "queue" else self.play_query(self.query, track.id))
         self.menu_item(menu, "Add to queue", lambda: self.app.player.append(ids))
         self.menu_item(menu, "Edit metadata…", lambda: self.edit_metadata(ids))
+        self.menu_item(menu, "Sync to remote server", lambda: self.sync_remote_tracks(ids))
         playlists = Gtk.Menu()
         for playlist in self.app.db.playlists():
             self.menu_item(playlists, playlist["name"], lambda p=playlist: self._playlist_add(p["id"], ids))
@@ -991,6 +992,18 @@ class Window(Gtk.ApplicationWindow):
         self.menu_item(menu, "Show in folder", lambda: self.reveal(track))
         self.popup(menu, event, widget)
         return True
+
+    def sync_remote_tracks(self, ids):
+        relay = getattr(self.app, "relay", None)
+        if not relay or not self.app.settings.data["relay_enabled"]:
+            self.open_settings("Remote")
+            self.status("Enable remote library sync in Settings → Remote, then right-click songs to sync them.")
+            return
+        try:
+            count = relay.queue_tracks(ids)
+            self.status(f"Queued {count:,} song{'s' if count != 1 else ''} for the remote server")
+        except (OSError, sqlite3.Error, ValueError) as error:
+            self.error(str(error))
 
     def _queue_remove(self, selected):
         for _, position in sorted(selected, key=lambda x: x[1], reverse=True):

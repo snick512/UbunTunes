@@ -1,6 +1,7 @@
 """Exercise the relay API and publisher with memory transports and loopback TCP."""
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import datetime
 from http.client import HTTPConnection, HTTPResponse
 import io
 import json
@@ -245,6 +246,165 @@ class RelayTests(Case):
         self.assertLessEqual(self.publisher.budget.data["bytes"], 1024**2)
         self.assertIn("daily relay upload budget", self.publisher.last_error)
 
+    def test_manual_selections_sync_outside_schedule_with_art_lyrics_and_own_web_player(self):
+        song = self.track("Selected", artist="The Band", lyrics="Local lyrics")
+        cover = self.root / "cover.png"
+        cover.write_bytes(b"\x89PNG\r\n\x1a\ncover fixture")
+        self.db.upsert(replace(song, art_path=str(cover)))
+        other = self.track("Also selected")
+        unused = self.track("Leave for scheduled sync")
+        self.publisher.options.update(relay_sync_all=True, relay_schedule_enabled=True,
+            relay_schedule_start="23:00", relay_schedule_end="23:30", background_color="#201735")
+        self.publisher.clock = lambda: datetime(2026, 12, 2, 12).timestamp()
+        self.assertEqual(self.publisher.queue_tracks([song.id, other.id, song.id]), 2)
+        for _ in range(5):
+            self.publisher.tick()
+            self.drain()
+        self.assertEqual(self.store.statistics()["uploaded"], 2)
+        self.assertEqual(self.store.status(unused.id)["state"], "waiting")
+        self.assertEqual(self.publisher.outbox.count(self.options["relay_url"]), 0)
+        before = self.transport.uploads
+        self.publisher.queue_tracks([song.id])
+        self.publisher.tick()
+        self.drain()
+        self.assertEqual(self.transport.uploads, before, "Syncing an existing remote copy must not upload duplicates")
+        with self.store.db() as db, db:
+            self.store._set(db, "last_seen", 0)
+        login, _ = self.login()
+        self.assertEqual(self.request(f"/art/{song.id}?media={login['media_token']}")[2], cover.read_bytes())
+        status, _, raw = self.request(f"/api/lyrics/{song.id}", key=login["token"])
+        self.assertEqual((status, json.loads(raw)["lyrics"]), (200, "Local lyrics"))
+        self.assertEqual(self.request(f"/stream/{song.id}?media={login['media_token']}")[2], Path(song.path).read_bytes())
+        status, _, page = self.request("/")
+        self.assertEqual(status, 200)
+        for control in (b'id="shuffle"', b'id="repeat"', b'id="lyrics-dialog"'):
+            self.assertIn(control, page)
+        self.assertEqual(json.loads(self.request("/api/theme")[2])["bg"], "#201735")
+        self.config["public_url"] = "https://music.example.test/library"
+        status, _, config = self.request("/client-config.js")
+        self.assertEqual(status, 200)
+        public = json.loads(config.decode().split("=", 1)[1].rstrip(";\n"))
+        self.assertEqual(public, {"apiUrl": "https://music.example.test/library"})
+        self.assertNotIn(self.config["upload_key"], config.decode())
+        self.assertNotIn(self.config["admin_key"], config.decode())
+
+    def test_failed_submission_and_restart_keep_the_selected_songs_queued(self):
+        song = self.track()
+        self.publisher.queue_tracks([song.id])
+        self.publisher.sync_catalog()
+        original = self.transport.json
+        def unavailable(path, data=None):
+            if path == "/uplink/queue":
+                raise RelayError("Connection unavailable")
+            return original(path, data)
+        with patch.object(self.transport, "json", side_effect=unavailable), self.assertRaises(RelayError):
+            self.publisher.tick()
+        self.publisher.close()
+        self.publisher.executor.shutdown(wait=True)
+        self.publisher = Publisher(self.paths, self.options, None, self.publisher.budget, self.transport, self.messages.append)
+        self.assertEqual(self.publisher.outbox.count(self.options["relay_url"]), 1)
+        self.publisher.tick()
+        self.drain()
+        self.assertEqual(self.store.statistics()["uploaded"], 1)
+
+    def test_background_batches_are_spaced_across_restarts_and_manual_sync_bypasses_spacing(self):
+        songs = [self.track("spaced"+str(index)) for index in range(3)]
+        self.publisher.options.update(relay_sync_interval_minutes=60)
+        self.publisher.full_once = True
+        self.publisher.clock = lambda: 10000
+        self.publisher.tick()
+        self.drain()
+        self.assertEqual(self.store.statistics()["uploaded"], 1)
+        self.publisher.tick()
+        self.drain()
+        self.assertEqual(self.store.statistics()["uploaded"], 1)
+        self.publisher.queue_tracks([songs[-1].id])
+        self.publisher.tick()
+        self.drain()
+        self.assertEqual(self.store.statistics()["uploaded"], 2)
+        self.publisher.close()
+        self.publisher.executor.shutdown(wait=True)
+        self.publisher = Publisher(self.paths, self.publisher.options, None, self.publisher.budget,
+                                   self.transport, self.messages.append, clock=lambda: 10000)
+        self.publisher.tick()
+        self.drain()
+        self.assertEqual(self.store.statistics()["uploaded"], 2, "Restarting must not bypass the batch interval")
+        self.publisher.clock = lambda: 14000
+        self.publisher.tick()
+        self.drain()
+        self.assertEqual(self.store.statistics()["uploaded"], 3)
+        self.publisher.tick()
+        self.assertFalse(self.publisher.full_once, "A one-time library sync must finish after the remote copies are complete")
+
+    def test_manual_sync_respects_daily_quota_and_file_limit(self):
+        songs = [self.track("manual"+str(index)) for index in range(8)]
+        self.publisher.options["relay_daily_mb"] = 1
+        self.publisher.queue_tracks([song.id for song in songs])
+        for _ in songs:
+            self.publisher.tick()
+            self.drain()
+        self.assertTrue(0 < self.store.statistics()["uploaded"] < 8)
+        self.assertLessEqual(self.publisher.budget.used(), 1024**2)
+        self.assertIn("daily relay upload budget", self.publisher.last_error)
+        large = self.track("Too large")
+        Path(large.path).write_bytes(b"x"*(1024**2+1))
+        self.db.upsert(replace(large, size=1024**2+1))
+        self.publisher.options.update(relay_daily_mb=0, relay_max_upload_mb=1)
+        self.publisher.queue_tracks([large.id])
+        before = self.transport.uploads
+        self.publisher.tick()
+        self.drain()
+        self.assertEqual(self.transport.uploads, before)
+        self.assertIn("upload size limit", self.publisher.last_error)
+
+    def test_pause_library_sync_retains_the_ability_to_sync_selected_songs(self):
+        songs = [self.track("pause"+str(index)) for index in range(2)]
+        self.publisher.options["relay_sync_all"] = True
+        self.publisher.full_once = True
+        client = RelayClient(self.paths)
+        client.publisher = self.publisher
+        client.pause_library()
+        self.assertFalse(self.publisher.full_once)
+        self.assertFalse(self.publisher.options["relay_sync_all"])
+        self.publisher.tick()
+        self.drain()
+        self.assertEqual(self.store.statistics()["uploaded"], 0)
+        client.queue_tracks([songs[0].id])
+        self.publisher.tick()
+        self.drain()
+        self.assertEqual(self.store.statistics()["uploaded"], 1)
+
+    def test_client_reconfiguration_preserves_queued_selections_and_one_time_pass(self):
+        song = self.track()
+        client = RelayClient(self.paths, transport_factory=lambda *args: self.transport)
+        self.addCleanup(client.close)
+        with patch("ubuntunes_player.relay_client.threading.Thread"):
+            client.configure(self.options)
+            client.queue_tracks([song.id])
+            client.sync(full=True)
+            client.publisher.outbox.defer(self.options["relay_url"], 1800, now=1000)
+            client.configure({**self.options, "relay_upload_kbps": 256})
+            self.assertTrue(client.publisher.full_once)
+            self.assertEqual(client.publisher.outbox.count(self.options["relay_url"]), 1)
+            self.assertEqual(client.publisher.outbox.next_batch(self.options["relay_url"]), 2800)
+            client.configure({**self.options, "relay_sync_interval_minutes": 30})
+            self.assertTrue(client.publisher.full_once)
+            self.assertEqual(client.publisher.outbox.next_batch(self.options["relay_url"]), 0,
+                             "Changing the schedule must immediately replace the previous batch delay")
+            client.close()
+
+    def test_manual_queue_api_requires_upload_credentials_and_valid_catalog_identities(self):
+        song = self.track()
+        self.publisher.sync_catalog()
+        login, _ = self.login()
+        data = {"source": self.publisher.source, "ids": [song.id]}
+        self.assertEqual(self.request("/uplink/queue", method="POST", data=data, key=login["token"])[0], 401)
+        self.assertEqual(self.request("/uplink/queue", method="POST", data=data, key=self.config["admin_key"])[0], 401)
+        for ids in ([True], ["1"], [song.id, 999999], list(range(1, 202))):
+            code, _, _ = self.request("/uplink/queue", method="POST", data={**data, "ids": ids}, key=self.config["upload_key"])
+            self.assertIn(code, (400, 404))
+        self.assertEqual(self.store.statistics()["pending"], 0, "Invalid batches must not partially enqueue songs")
+
     def test_deferred_full_sync_tracks_do_not_starve_later_songs_and_demand_wins(self):
         template = catalog_record(self.track())
         snapshot = "a"*64
@@ -424,3 +584,10 @@ class RelayTests(Case):
             code, headers, body = playing.result(timeout=10)
         self.assertEqual((code, body), (200, Path(song.path).read_bytes()))
         self.assertEqual(headers["Access-Control-Allow-Origin"], "https://player.example.test")
+        selected = self.track("Live selection")
+        self.publisher.queue_tracks([selected.id])
+        self.publisher.tick()
+        self.drain()
+        self.assertEqual(service.store.statistics()["uploaded"], 2)
+        code, _, body = browser(f"/stream/{selected.id}?media={media}")
+        self.assertEqual((code, body), (200, Path(selected.path).read_bytes()))
