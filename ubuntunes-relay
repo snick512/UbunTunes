@@ -1,0 +1,12 @@
+#!/usr/bin/env python3
+"""Run the headless relay from a checkout or local UbunTunes installation."""
+from pathlib import Path
+import sys
+
+root = Path(__file__).resolve().parent
+installed = root.parent / "share/ubuntunes"
+if not (root / "ubuntunes_player").is_dir() and (installed / "ubuntunes_player").is_dir():
+    sys.path.insert(0, str(installed))
+from ubuntunes_player.relay import main
+
+raise SystemExit(main())

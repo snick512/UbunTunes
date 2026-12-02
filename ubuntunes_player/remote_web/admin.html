@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>UbunTunes · Relay administration</title><link rel="stylesheet" href="./remote.css">
+  <script src="./client-config.js" defer></script><script src="./admin.js" defer></script></head>
+<body><header><a class="wordmark" href="./">UbunTunes</a><span class="muted">Relay administration</span></header>
+<main>
+  <form id="admin-connect" class="login connection-form">
+    <h1>Manage your relay</h1>
+    <label for="admin-api">API URL</label><input id="admin-api" type="url" placeholder="Same server">
+    <label for="admin-key">Admin key</label><input id="admin-key" type="password" autocomplete="off" required>
+    <button class="primary">Connect</button>
+  </form>
+  <p id="admin-message" role="status" aria-live="polite"></p>
+  <section id="admin-panel" hidden><h1>Storage and transfer limits</h1>
+    <p id="admin-stats" class="muted"></p>
+    <form id="admin-settings" class="connection-form admin-form">
+      <label>Uploaded media limit (MiB)<input name="storage_mb" type="number" min="64" max="1048576" required></label>
+      <label>Uploaded media expiry (unused days; 0 keeps copies)<input name="source_expiry_days" type="number" min="0" max="3650" required></label>
+      <label>Maximum audio upload (MiB)<input name="max_upload_mb" type="number" min="1" max="2048" required></label>
+      <label>Parallel upload slots<input name="upload_slots" type="number" min="1" max="3" required></label>
+      <label>Maximum catalog songs<input name="max_tracks" type="number" min="1" max="1000000" required></label>
+      <label>Catalog/lyrics budget (MiB each)<input name="catalog_mb" type="number" min="1" max="1024" required></label>
+      <label>Wait for an upload before retrying (seconds)<input name="wait_seconds" type="number" min="1" max="600" required></label>
+      <label>Transcoded cache limit (MiB)<input name="transcode_cache_mb" type="number" min="64" max="102400" required></label>
+      <label>Transcoded cache expiry (unused days; 0 keeps copies)<input name="transcode_cache_days" type="number" min="0" max="3650" required></label>
+      <label>Playback format<select name="transcode_mode"><option value="mp3">Compatible MP3</option><option value="auto">Automatic</option><option value="original">Original only</option></select></label>
+      <label>Allowed web-player origins, one per line<textarea name="allowed_origins" rows="4" placeholder="https://player.example.com"></textarea></label>
+      <label><input name="login_required" type="checkbox"> Require listener login</label>
+      <label><input name="record_usage" type="checkbox"> Record local visit and stream counters</label>
+      <label>Listener username<input name="username" maxlength="100" autocomplete="username"></label>
+      <label>New listener password (blank keeps current)<input name="new_password" type="password" autocomplete="new-password" maxlength="1024"></label>
+      <button class="primary">Save settings</button>
+    </form>
+    <div class="playback-options"><button id="admin-refresh">Refresh usage</button>
+      <button id="clear-uploaded">Clear idle uploaded copies</button><button id="clear-converted">Clear converted copies</button></div>
+    <p class="muted">The searchable catalog and desktop originals are retained. Full sync pauses when storage or daily transfer budgets are reached.</p>
+  </section>
+</main></body></html>

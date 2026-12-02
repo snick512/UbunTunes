@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=UbunTunes
+Comment=Your local music, beautifully organized
+Exec=ubuntunes %F
+Icon=io.github.ubuntunes.Player
+Terminal=false
+Categories=AudioVideo;Audio;Player;Music;
+MimeType=audio/mpeg;audio/flac;audio/ogg;audio/x-vorbis+ogg;audio/x-opus+ogg;audio/x-wav;audio/mp4;audio/aac;
+StartupNotify=true
+StartupWMClass=io.github.ubuntunes.Player
+Keywords=Music;Audio;Player;Playlists;

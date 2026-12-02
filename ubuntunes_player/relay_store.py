@@ -1,0 +1,439 @@
+"""A relay's replicated catalog, durable request queue and bounded uploaded media."""
+from contextlib import contextmanager
+from dataclasses import asdict
+import json
+import os
+import re
+from pathlib import Path
+import shutil
+import stat
+import tempfile
+import threading
+import time
+
+from .database import Database, Track
+from .library import Cancelled
+from .lyrics import display_lyrics
+from .relay_protocol import HASH, KINDS, clean_record
+
+
+class StoreError(Exception):
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS relay_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS relay_catalog(id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+ data TEXT NOT NULL,audio_cached INTEGER NOT NULL DEFAULT 0,lyrics_ready INTEGER NOT NULL DEFAULT 0,
+ encoded_key TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS relay_staging(id INTEGER PRIMARY KEY,data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS relay_requests(track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+ kind TEXT NOT NULL,revision TEXT NOT NULL,status TEXT NOT NULL,priority INTEGER NOT NULL DEFAULT 0,
+ lease_until REAL NOT NULL DEFAULT 0,retry_at REAL NOT NULL DEFAULT 0,error TEXT NOT NULL DEFAULT '',
+ PRIMARY KEY(track_id,kind));
+"""
+
+
+class RelayStore:
+    def __init__(self, directory, settings):
+        self.directory = Path(directory).absolute()
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.database = self.directory / "library.sqlite3"
+        self.settings = settings
+        self.lock = threading.RLock()
+        self.changed = threading.Condition(self.lock)
+        self.pins = {}
+        self.reserved = 0
+        self.active_uploads = 0
+        self.temporary_uploads = set()
+        with Database(self.database) as db:
+            db.connection.executescript(SCHEMA)
+
+    @contextmanager
+    def db(self):
+        with Database(self.database) as db:
+            yield db.connection
+
+    @staticmethod
+    def _meta(db, key, fallback=""):
+        row = db.execute("SELECT value FROM relay_meta WHERE key=?", (key,)).fetchone()
+        return row[0] if row else fallback
+
+    @staticmethod
+    def _set(db, key, value):
+        db.execute("INSERT OR REPLACE INTO relay_meta VALUES(?,?)", (key, str(value)))
+
+    def _publisher(self, db, source):
+        if not isinstance(source, str) or not 16 <= len(source) <= 128 or not source.isalnum():
+            raise StoreError("Invalid desktop identity.")
+        owner = self._meta(db, "publisher")
+        if owner and owner != source:
+            raise StoreError("This relay belongs to another desktop profile. Use its original profile or a separate relay.", 409)
+        self._set(db, "publisher", source)
+        self._set(db, "last_seen", time.time())
+
+    def begin(self, source, snapshot):
+        if not isinstance(snapshot, str) or not HASH.fullmatch(snapshot):
+            raise StoreError("Invalid catalog snapshot.")
+        with self.lock, self.db() as db, db:
+            self._publisher(db, source)
+            db.execute("DELETE FROM relay_staging")
+            self._set(db, "staging", snapshot)
+        return {"ok": True}
+
+    def batch(self, source, snapshot, records):
+        if not isinstance(records, list) or len(records) > 200:
+            raise StoreError("Catalog batches must contain at most 200 songs.", 413)
+        values = [clean_record(record) for record in records]
+        with self.lock, self.db() as db, db:
+            self._publisher(db, source)
+            if self._meta(db, "staging") != snapshot:
+                raise StoreError("The catalog snapshot expired. Start it again.", 409)
+            db.executemany("INSERT OR REPLACE INTO relay_staging VALUES(?,?)",
+                [(record["id"], json.dumps(record, ensure_ascii=False)) for record in values])
+            count, size = db.execute("SELECT COUNT(*),COALESCE(SUM(length(CAST(data AS BLOB))),0) FROM relay_staging").fetchone()
+            if count > self.settings["max_tracks"] or size > self.settings["catalog_mb"]*1024**2:
+                raise StoreError("The replicated catalog exceeds this relay's configured catalog limit.", 413)
+        return {"ok": True}
+
+    def _paths(self, record):
+        audio = self.directory / "media" / str(record["id"]) / (record["revision"]+"."+record["extension"])
+        art = self.directory / "art" / str(record["id"]) / (record["art_revision"]+".img") if record["art_revision"] else None
+        return audio, art
+
+    def commit(self, source, snapshot, playlists, theme):
+        if not isinstance(playlists, list) or len(playlists) > 10000 or not isinstance(theme, dict):
+            raise StoreError("Invalid catalog collections.")
+        with self.changed, self.db() as db, db:
+            self._publisher(db, source)
+            if self._meta(db, "staging") != snapshot:
+                raise StoreError("The catalog snapshot expired. Start it again.", 409)
+            for row in db.execute("SELECT data FROM relay_staging ORDER BY id"):
+                record = json.loads(row[0])
+                old = db.execute("SELECT c.data,c.lyrics_ready,c.encoded_key,t.lyrics FROM relay_catalog c JOIN tracks t ON t.id=c.id WHERE c.id=?",
+                                 (record["id"],)).fetchone()
+                previous = json.loads(old[0]) if old else {}
+                audio, art = self._paths(record)
+                same_lyrics = previous.get("lyrics_revision") == record["lyrics_revision"]
+                track = Track(id=record["id"], path=str(audio), title=record["title"], artist=record["artist"],
+                    album_artist=record["album_artist"], album=record["album"], genre=record["genre"],
+                    year=record["year"], track_no=record["track_no"], disc_no=record["disc_no"],
+                    duration_ms=record["duration_ms"], size=record["size"], mtime=record["mtime"],
+                    liked=int(bool(record["liked"])), starred=int(bool(record["starred"])),
+                    mbid="relay:"+record["album_id"], filetype=record["extension"],
+                    art_path=str(art) if art else "", lyrics=old[3] if old and same_lyrics else "",
+                    available=int(self._regular(audio)))
+                fields = asdict(track)
+                # Keep remote listening counters while applying the desktop catalog.
+                updates = [name for name in fields if name not in ("id", "play_count", "last_played", "added")]
+                db.execute(f"INSERT INTO tracks({','.join(fields)}) VALUES({','.join('?' for _ in fields)}) "
+                    f"ON CONFLICT(id) DO UPDATE SET {','.join(name+'=excluded.'+name for name in updates)}", tuple(fields.values()))
+                encoded = old[2] if old and previous.get("revision") == record["revision"] else ""
+                db.execute("INSERT OR REPLACE INTO relay_catalog VALUES(?,?,?,?,?)", (record["id"], json.dumps(record),
+                    int(self._regular(audio)), int(bool(old and same_lyrics and old[1])), encoded))
+                if previous and previous.get("revision") != record["revision"]:
+                    db.execute("DELETE FROM relay_requests WHERE track_id=?", (record["id"],))
+            db.execute("DELETE FROM tracks WHERE id NOT IN (SELECT id FROM relay_staging)")
+            db.execute("DELETE FROM playlists")
+            for playlist in playlists:
+                if (not isinstance(playlist, dict) or type(playlist.get("id")) is not int or playlist["id"] < 1
+                        or not isinstance(playlist.get("name"), str) or not 1 <= len(playlist["name"]) <= 1000
+                        or not isinstance(playlist.get("tracks"), list) or len(playlist["tracks"]) > self.settings["max_tracks"]):
+                    raise StoreError("Invalid playlist.")
+                db.execute("INSERT INTO playlists VALUES(?,?)", (playlist["id"], playlist["name"]))
+                if any(type(track_id) is not int for track_id in playlist["tracks"]):
+                    raise StoreError("Invalid playlist song.")
+                ids = list(dict.fromkeys(playlist["tracks"]))
+                for position, track_id in enumerate(ids):
+                    if type(track_id) is not int:
+                        raise StoreError("Invalid playlist song.")
+                    db.execute("INSERT OR IGNORE INTO playlist_tracks SELECT ?,id,? FROM tracks WHERE id=?",
+                               (playlist["id"], position, track_id))
+            self._set(db, "catalog_digest", snapshot)
+            self._set(db, "theme", json.dumps(theme))
+            self._set(db, "staging", "")
+            db.execute("DELETE FROM relay_staging")
+            self.changed.notify_all()
+        self.prune()
+        return {"ok": True}
+
+    @staticmethod
+    def _regular(path):
+        try:
+            return stat.S_ISREG(path.lstat().st_mode)
+        except FileNotFoundError:
+            return False
+
+    def _record(self, db, track_id):
+        row = db.execute("SELECT data,lyrics_ready,encoded_key FROM relay_catalog WHERE id=?", (track_id,)).fetchone()
+        if row is None:
+            raise StoreError("This song is no longer in the replicated library.", 404)
+        return json.loads(row[0]), bool(row[1]), row[2]
+
+    def _enqueue(self, db, track_id, kind, priority=0):
+        record, lyrics_ready, _ = self._record(db, track_id)
+        audio, art = self._paths(record)
+        revision = record[{"audio": "revision", "art": "art_revision", "lyrics": "lyrics_revision"}[kind]]
+        if (kind == "audio" and self._regular(audio)) or (kind == "art" and (art is None or self._regular(art))) or (kind == "lyrics" and lyrics_ready):
+            return True
+        old = db.execute("SELECT * FROM relay_requests WHERE track_id=? AND kind=?", (track_id, kind)).fetchone()
+        if old and old["revision"] == revision and (old["status"] in ("queued", "uploading") or old["retry_at"] > time.time()):
+            db.execute("UPDATE relay_requests SET priority=MIN(priority,?) WHERE track_id=? AND kind=?", (priority, track_id, kind))
+            return False
+        db.execute("INSERT OR REPLACE INTO relay_requests VALUES(?,?,?,'queued',?,0,0,'')", (track_id, kind, revision, priority))
+        return False
+
+    def request(self, track_id, kind="audio"):
+        if kind not in KINDS:
+            raise StoreError("Unknown upload kind.")
+        with self.changed, self.db() as db, db:
+            ready = self._enqueue(db, track_id, kind)
+            self.changed.notify_all()
+            return ready
+
+    def heartbeat(self, source, full=False, limit=1):
+        with self.changed, self.db() as db, db:
+            self._publisher(db, source)
+            active = db.execute("SELECT COUNT(*) FROM relay_requests WHERE status='uploading' AND lease_until>?", (time.time(),)).fetchone()[0]
+            limit = min(max(int(limit), 0), max(0, self.settings["upload_slots"]-active))
+            if full and limit:
+                # A batch of oversized/deferred songs must not starve later songs.
+                for row in db.execute("SELECT c.id FROM relay_catalog c LEFT JOIN relay_requests r "
+                                      "ON r.track_id=c.id AND r.kind='audio' WHERE c.audio_cached=0 "
+                                      "AND (r.track_id IS NULL OR r.retry_at<=?) ORDER BY c.id LIMIT 100",
+                                      (time.time(),)).fetchall():
+                    self._enqueue(db, row[0], "audio", 1)
+            now = time.time()
+            rows = db.execute("SELECT * FROM relay_requests WHERE (status IN ('queued','error') OR (status='uploading' AND lease_until<?)) "
+                              "AND retry_at<=? AND (priority=0 OR ?) ORDER BY priority,track_id,kind LIMIT ?",
+                              (now, now, bool(full), limit)).fetchall()
+            jobs = []
+            for row in rows:
+                db.execute("UPDATE relay_requests SET status='uploading',lease_until=? WHERE track_id=? AND kind=?",
+                           (now+300, row["track_id"], row["kind"]))
+                jobs.append({"id": row["track_id"], "kind": row["kind"], "revision": row["revision"], "bulk": row["priority"] == 1})
+            stats = db.execute("SELECT COUNT(*),COALESCE(SUM(audio_cached),0) FROM relay_catalog").fetchone()
+            self.changed.notify_all()
+            return {"jobs": jobs, "catalog_digest": self._meta(db, "catalog_digest"), "tracks": stats[0], "uploaded": stats[1],
+                    "max_upload_mb": min(self.settings["max_upload_mb"], self.settings["storage_mb"]), "upload_slots": self.settings["upload_slots"]}
+
+    def report(self, track_id, kind, revision, message, retry=60):
+        if (type(track_id) is not int or track_id < 1 or kind not in KINDS
+                or not isinstance(revision, str) or not HASH.fullmatch(revision) or type(retry) is not int):
+            raise StoreError("Invalid upload result.")
+        with self.changed, self.db() as db, db:
+            db.execute("UPDATE relay_requests SET status='error',error=?,retry_at=?,lease_until=0 "
+                       "WHERE track_id=? AND kind=? AND revision=?", (str(message)[:500], time.time()+min(max(int(retry), 5), 86400),
+                                                                  track_id, kind, revision))
+            self.changed.notify_all()
+
+    def status(self, track_id):
+        with self.lock, self.db() as db:
+            record, _, key = self._record(db, track_id)
+            ready = self._regular(self._paths(record)[0])
+            online = time.time()-float(self._meta(db, "last_seen", "0")) < 30
+            request = db.execute("SELECT status,error,retry_at FROM relay_requests WHERE track_id=? AND kind='audio'", (track_id,)).fetchone()
+            state = "ready" if ready else ("offline" if not online else (request[0] if request else "waiting"))
+            message = (request[1] if request and request[0] == "error" else
+                       ("Waiting for your desktop. Keep UbunTunes open to send this song." if not online else "Preparing this song from your desktop…"))
+            retry = max(1, int(request[2]-time.time())) if request and request[0] == "error" else 0
+            return {"state": state, "error": message, "retry_after": retry, "encoded_key": key}
+
+    @contextmanager
+    def lease(self, track_id, kind, cancel, authorize):
+        deadline = time.monotonic()+self.settings["wait_seconds"]
+        path = None
+        while True:
+            authorize()
+            if cancel.is_set():
+                raise Cancelled("Relay request cancelled")
+            with self.changed, self.db() as db, db:
+                ready = self._enqueue(db, track_id, kind)
+                record, _, _ = self._record(db, track_id)
+                path = self._paths(record)[0 if kind == "audio" else 1]
+                if ready:
+                    if path is None or not self._regular(path):
+                        raise StoreError("Artwork is unavailable.", 404)
+                    self.pins[str(path)] = self.pins.get(str(path), 0)+1
+                    os.utime(path, None, follow_symlinks=False)
+                    break
+                row = db.execute("SELECT status,error FROM relay_requests WHERE track_id=? AND kind=?", (track_id, kind)).fetchone()
+                if row and row[0] == "error":
+                    raise StoreError(row[1] or "The desktop could not upload this song.", 503)
+                if time.time()-float(self._meta(db, "last_seen", "0")) > 30:
+                    raise StoreError("Waiting for your desktop. Keep UbunTunes open to send this song.", 503)
+                if time.monotonic() > deadline:
+                    raise StoreError("Waiting for your desktop to upload this song. Playback will retry automatically.", 503)
+            with self.changed:
+                self.changed.wait(.5)
+        try:
+            yield path
+        finally:
+            with self.lock:
+                self.pins[str(path)] -= 1
+                if not self.pins[str(path)]:
+                    self.pins.pop(str(path))
+
+    def theme(self):
+        with self.db() as db:
+            return json.loads(self._meta(db, "theme", "{}"))
+
+    def encoded(self, track_id, key=None, revision=None):
+        with self.lock, self.db() as db, db:
+            record, _, existing = self._record(db, track_id)
+            if key is not None and (revision is None or revision == record["revision"]):
+                db.execute("UPDATE relay_catalog SET encoded_key=? WHERE id=?", (key, track_id))
+                return key
+            return existing
+
+    def _files(self):
+        files = []
+        for folder in ("media", "art"):
+            for path in (self.directory / folder).glob("*/*"):
+                if path.parent.name.isdigit() and HASH.fullmatch(path.stem):
+                    info = path.lstat()
+                    if stat.S_ISREG(info.st_mode):
+                        files.append((path, info.st_size, info.st_mtime))
+        return files
+
+    def _evict(self, required=0, bulk=False, clear=False):
+        files = sorted(self._files(), key=lambda item: item[2])
+        total = sum(size for _, size, _ in files)
+        now = time.time()
+        limit = self.settings["storage_mb"]*1024**2
+        for path, size, touched in files:
+            if self.pins.get(str(path)):
+                continue
+            expired = self.settings["source_expiry_days"] > 0 and now-touched > self.settings["source_expiry_days"]*86400
+            if clear or expired or (not bulk and total+self.reserved+required > limit):
+                path.unlink(missing_ok=True)
+                total -= size
+        if total+self.reserved+required > limit:
+            raise StoreError("Relay storage is full. Increase its storage limit or clear uploaded copies before syncing more songs.", 507)
+
+    def prune(self, clear=False):
+        with self.lock, self.db() as db, db:
+            rows = db.execute("SELECT id,data FROM relay_catalog").fetchall()
+            known = set()
+            for row in rows:
+                known.update(str(path) for path in self._paths(json.loads(row[1])) if path is not None)
+            for path, _, _ in self._files():
+                if str(path) not in known and not self.pins.get(str(path)):
+                    path.unlink(missing_ok=True)
+            self._evict(clear=clear)
+            for row in rows:
+                record = json.loads(row[1])
+                cached = int(self._regular(self._paths(record)[0]))
+                db.execute("UPDATE relay_catalog SET audio_cached=? WHERE id=? AND audio_cached<>?", (cached, row[0], cached))
+                db.execute("UPDATE tracks SET available=? WHERE id=? AND available<>?", (cached, row[0], cached))
+            for folder in ("media", "art", "incoming"):
+                base = self.directory / folder
+                candidates = list(base.glob("*/.upload-*")) if folder != "incoming" else list(base.glob(".upload-*"))
+                for path in candidates:
+                    if (re.fullmatch(r"\.upload-[a-z0-9_]{8}", path.name) and str(path) not in self.temporary_uploads
+                            and stat.S_ISREG(path.lstat().st_mode)):
+                        path.unlink(missing_ok=True)
+
+    def receive(self, track_id, kind, revision, stream, length, bulk=False, cancel=None):
+        if kind not in KINDS or not HASH.fullmatch(revision):
+            raise StoreError("Invalid upload target.")
+        maximum = {"audio": self.settings["max_upload_mb"]*1024**2, "art": 16*1024**2, "lyrics": 1024**2}[kind]
+        if not 0 <= length <= maximum or (kind != "lyrics" and length == 0):
+            raise StoreError("This upload exceeds the relay's per-file limit.", 413)
+        temporary = None
+        reserved = False
+        received = False
+        temporary_name = None
+        try:
+            with self.lock, self.db() as db:
+                if self.active_uploads >= self.settings["upload_slots"]:
+                    raise StoreError("The relay upload slots are busy. Retry shortly.", 429)
+                record, _, _ = self._record(db, track_id)
+                expected = record[{"audio": "revision", "art": "art_revision", "lyrics": "lyrics_revision"}[kind]]
+                if revision != expected:
+                    raise StoreError("The song changed. Refresh the replicated catalog before uploading.", 409)
+                if kind == "audio" and record["size"] and length != record["size"]:
+                    raise StoreError("The source file changed. Rescan the desktop library before uploading it.", 409)
+                self._evict(required=length, bulk=bulk)
+                if shutil.disk_usage(self.directory).free < self.reserved+length+8*1024**2:
+                    raise StoreError("The relay does not have enough free disk space.", 507)
+                self.reserved += length
+                self.active_uploads += 1
+                reserved = True
+                target = self._paths(record)[0 if kind == "audio" else 1] if kind != "lyrics" else None
+                parent = target.parent if target else self.directory / "incoming"
+                if parent is None:
+                    raise StoreError("This song has no artwork.", 404)
+                parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                descriptor, temporary = tempfile.mkstemp(prefix=".upload-", dir=parent)
+                temporary_name = temporary
+                self.temporary_uploads.add(temporary)
+            remaining, touched = length, 0
+            with os.fdopen(descriptor, "wb") as output:
+                while remaining:
+                    if cancel and cancel.is_set():
+                        raise Cancelled("Upload cancelled")
+                    block = stream.read(min(64*1024, remaining))
+                    if not block:
+                        raise StoreError("The upload was interrupted. The desktop will retry it.", 400)
+                    output.write(block)
+                    remaining -= len(block)
+                    if time.monotonic()-touched > 5:
+                        with self.db() as db, db:
+                            self._set(db, "last_seen", time.time())
+                            db.execute("UPDATE relay_requests SET lease_until=? WHERE track_id=? AND kind=?",
+                                       (time.time()+300, track_id, kind))
+                        touched = time.monotonic()
+                output.flush()
+                os.fsync(output.fileno())
+            with self.changed, self.db() as db, db:
+                current, _, _ = self._record(db, track_id)
+                if current[{"audio": "revision", "art": "art_revision", "lyrics": "lyrics_revision"}[kind]] != revision:
+                    raise StoreError("The catalog changed during this upload. Retry the current song.", 409)
+                if kind == "lyrics":
+                    text = display_lyrics(Path(temporary).read_text(encoding="utf-8"))
+                    total = db.execute("SELECT COALESCE(SUM(length(CAST(lyrics AS BLOB))),0) FROM tracks WHERE id<>?", (track_id,)).fetchone()[0]
+                    if total+len(text.encode()) > self.settings["catalog_mb"]*1024**2:
+                        raise StoreError("The relay lyrics cache reached its catalog storage limit.", 413)
+                    db.execute("UPDATE tracks SET lyrics=? WHERE id=?", (text, track_id))
+                    db.execute("UPDATE relay_catalog SET lyrics_ready=1 WHERE id=?", (track_id,))
+                else:
+                    if kind == "art":
+                        with open(temporary, "rb") as image:
+                            magic = image.read(12)
+                        if not (magic.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"GIF87a", b"GIF89a"))
+                                or (magic[:4] == b"RIFF" and magic[8:12] == b"WEBP")):
+                            raise StoreError("Unsupported artwork image.")
+                    os.replace(temporary, target)
+                    temporary = None
+                    if kind == "audio":
+                        db.execute("UPDATE relay_catalog SET audio_cached=1 WHERE id=?", (track_id,))
+                        db.execute("UPDATE tracks SET available=1 WHERE id=?", (track_id,))
+                db.execute("DELETE FROM relay_requests WHERE track_id=? AND kind=? AND revision=?", (track_id, kind, revision))
+                self.changed.notify_all()
+                received = True
+            return {"ok": True}
+        finally:
+            if temporary:
+                Path(temporary).unlink(missing_ok=True)
+            if reserved:
+                with self.changed, self.db() as db, db:
+                    self.reserved -= length
+                    self.active_uploads -= 1
+                    self.temporary_uploads.discard(temporary_name)
+                    if not received:
+                        db.execute("UPDATE relay_requests SET status='queued',lease_until=0 WHERE track_id=? AND kind=? "
+                                   "AND revision=? AND status='uploading'", (track_id, kind, revision))
+                    self.changed.notify_all()
+
+    def statistics(self):
+        with self.lock, self.db() as db:
+            files = self._files()
+            return {"tracks": db.execute("SELECT COUNT(*) FROM relay_catalog").fetchone()[0],
+                    "uploaded": db.execute("SELECT COUNT(*) FROM relay_catalog WHERE audio_cached=1").fetchone()[0],
+                    "bytes": sum(size for _, size, _ in files), "files": len(files),
+                    "pending": db.execute("SELECT COUNT(*) FROM relay_requests WHERE status IN ('queued','uploading')").fetchone()[0],
+                    "last_seen": float(self._meta(db, "last_seen", "0")),
+                    "usage": {row[0]: row[1] for row in db.execute("SELECT key,value FROM usage")}}

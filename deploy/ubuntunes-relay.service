@@ -1,0 +1,23 @@
+[Unit]
+Description=UbunTunes music relay
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=ubuntunes
+Group=ubuntunes
+WorkingDirectory=/opt/ubuntunes
+ExecStart=/usr/bin/python3 -u -m ubuntunes_player.relay --config /var/lib/ubuntunes-relay/relay.json
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/ubuntunes-relay
+
+[Install]
+WantedBy=multi-user.target

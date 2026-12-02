@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ubuntunes"
+version = "1.2.1"
+description = "A native Python music player for Linux and Wayland"
+requires-python = ">=3.10"
+
+[project.optional-dependencies]
+tags = ["mutagen>=1.45"]
+
+[project.scripts]
+ubuntunes = "ubuntunes_player.__main__:main"
+ubuntunes-relay = "ubuntunes_player.relay:main"
+ubuntunes-export-web = "ubuntunes_player.web_export:main"
+
+[tool.setuptools.packages.find]
+include = ["ubuntunes_player*"]
+
+[tool.setuptools.package-data]
+ubuntunes_player = ["remote_web/*.html", "remote_web/*.css", "remote_web/*.js"]

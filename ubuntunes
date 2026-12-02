@@ -1,0 +1,15 @@
+#!/usr/bin/env python3
+"""Run from a checkout or from PREFIX/share/ubuntunes after installation."""
+from pathlib import Path
+import sys
+
+root = Path(__file__).resolve().parent
+installed = root.parent / "share" / "ubuntunes"
+if not (root / "ubuntunes_player").is_dir() and (installed / "ubuntunes_player").is_dir():
+    sys.path.insert(0, str(installed))
+elif (root.parent / "ubuntunes_player").is_dir():
+    sys.path.insert(0, str(root.parent))
+
+from ubuntunes_player.__main__ import main
+
+raise SystemExit(main())

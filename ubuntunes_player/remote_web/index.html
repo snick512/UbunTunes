@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>UbunTunes · Remote</title>
+  <link rel="stylesheet" href="./remote.css">
+  <script src="./client-config.js" defer></script>
+  <script src="./connection.js" defer></script>
+  <script src="./playback.js" defer></script>
+  <script src="./remote.js" defer></script>
+</head>
+<body>
+  <header>
+    <a class="wordmark" href="./">UbunTunes</a><span class="muted">Remote</span>
+    <button id="connection-open" class="quiet" aria-haspopup="dialog">Connection</button>
+    <button id="logout" class="quiet" hidden>Sign out</button>
+  </header>
+  <p id="notice" class="notice" role="status" aria-live="polite" hidden></p>
+  <main>
+    <p id="connecting" class="muted">Connecting to your library…</p>
+    <section id="login" class="login" aria-labelledby="login-title" hidden>
+      <h1 id="login-title">Your library. Your rhythm.</h1>
+      <p class="muted">Sign in to listen.</p>
+      <form id="login-form">
+        <label for="username">Username</label>
+        <input id="username" name="username" autocomplete="username" maxlength="100" required>
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" maxlength="1024" required>
+        <button id="sign-in" class="primary" type="submit">Sign in</button>
+      </form>
+    </section>
+    <section id="library" aria-labelledby="collection-title" hidden>
+      <div class="toolbar">
+        <h1 id="collection-title">Library</h1>
+        <input id="search" type="search" placeholder="Search your music" aria-label="Search title, artist or album" maxlength="500">
+        <button id="refresh" class="quiet">Refresh</button>
+      </div>
+      <nav aria-label="Music collections">
+        <button data-view="library" aria-pressed="true">Library</button>
+        <button data-view="liked" aria-pressed="false">Liked</button>
+        <button data-view="starred" aria-pressed="false">Starred</button>
+        <select id="playlists" aria-label="Choose playlist"><option value="">Playlists</option></select>
+      </nav>
+      <p id="count" class="muted" aria-live="polite"></p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Song</th><th scope="col">Artist</th><th scope="col">Album</th><th scope="col" class="duration">Time</th></tr></thead>
+          <tbody id="tracks"></tbody>
+        </table>
+      </div>
+      <p id="empty" class="muted" hidden>No songs found.</p>
+      <button id="more" hidden>Show more songs</button>
+    </section>
+  </main>
+  <footer id="player" hidden>
+    <div class="playing">
+      <img id="cover" width="52" height="52" alt="" hidden>
+      <div class="playing-info"><button id="playing-title" class="text-link" aria-label="Open playing album"></button>
+        <button id="playing-artist" class="text-link muted" aria-label="Open playing artist"></button></div>
+      <div class="transport"><button id="previous" aria-label="Previous song">Previous</button>
+        <button id="toggle" class="primary" aria-label="Play or pause">Play</button>
+        <button id="next" aria-label="Next song">Next</button></div>
+      <label class="volume"><span>Volume</span> <input id="volume" aria-label="Volume" type="range" min="0" max="1" step="0.01" value="0.75"></label>
+    </div>
+    <div class="playback-options" role="group" aria-label="Playback options">
+      <button id="shuffle" class="quiet" aria-pressed="false">Shuffle</button>
+      <button id="repeat" class="quiet" aria-label="Repeat: Off. Click to repeat all songs.">Repeat: Off</button>
+      <button id="lyrics" class="quiet" aria-haspopup="dialog" aria-controls="lyrics-dialog" aria-expanded="false" hidden>Lyrics</button>
+    </div>
+    <div class="seek-row"><span id="elapsed">0:00</span>
+      <input id="seek" aria-label="Seek in song" type="range" min="0" max="1" step="0.1" value="0" disabled>
+      <span id="length">0:00</span></div>
+    <audio id="audio" preload="metadata"></audio>
+  </footer>
+  <dialog id="connection-dialog" aria-labelledby="connection-heading">
+    <div class="lyrics-head"><h2 id="connection-heading">Connect your library</h2>
+      <button id="connection-close" class="quiet" aria-label="Close connection settings">×</button></div>
+    <form id="connection-form" class="connection-form">
+      <label for="api-url">API URL</label>
+      <input id="api-url" type="url" placeholder="Same server, or https://music.example.com" autocomplete="url">
+      <p class="muted">Use your relay service or a reachable desktop API. Leave blank to use this server.</p>
+      <p id="connection-error" role="alert"></p>
+      <button class="primary" type="submit">Connect</button>
+    </form>
+  </dialog>
+  <dialog id="lyrics-dialog" aria-labelledby="lyrics-heading" aria-describedby="lyrics-song">
+    <div class="lyrics-head">
+      <div><h2 id="lyrics-heading">Lyrics</h2><p id="lyrics-song" class="muted"></p></div>
+      <button id="lyrics-close" class="quiet" aria-label="Close lyrics" autofocus>×</button>
+    </div>
+    <div id="lyrics-content" class="lyrics-content" role="region" aria-label="Song lyrics" tabindex="0"></div>
+  </dialog>
+</body>
+</html>
