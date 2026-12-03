@@ -37,6 +37,8 @@ Play an entire album as it was intended, create your own listening queue, or red
 ## Start listening
 
 See [BUILDING.md](BUILDING.md) for dependencies and installation instructions.
+See [CHANGELOG.md](CHANGELOG.md) for project changes and
+[STYLE_GUIDE.md](STYLE_GUIDE.md) for design and contribution conventions.
 
 ```sh
 ./ubuntunes
