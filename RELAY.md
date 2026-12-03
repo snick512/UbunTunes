@@ -96,12 +96,57 @@ Sync again requests an immediate retry without bypassing those limits. The
 desktop status confirms how many songs were queued. Settings shows connection
 status, current transfers and today's reserved/sent upload usage.
 
+## Space-saving MP3 uploads
+
+In Settings → Remote, enable **Convert non-MP3 tracks to 192 kbps MP3 before
+upload** to prepare compatible copies on the desktop before sending audio. The
+option starts off. It applies to manual selections, scheduled/full-library sync,
+Liked/Starred sync and browser-requested uploads. Existing MP3 files, including
+those at other bitrates, are sent unchanged.
+
+Install FFmpeg with `libmp3lame` on the **desktop**, and update the remote Python
+package with the desktop. Each non-MP3 upload uses a temporary 192 kbit/s,
+44.1 kHz stereo MP3. The temporary copy is removed after the upload attempt,
+including successful uploads, connection failures, encoding errors and
+cancellation. No persistent upload-conversion cache is kept. Desktop originals,
+metadata edits and the independent web-playback cache are preserved.
+
+The daily quota, speed cap and maximum single upload apply to the converted
+bytes, so a large original can fit within a smaller upload limit. A copy that
+exceeds that limit is discarded without being sent. If conversion is unavailable
+or fails, the desktop reports the problem and retries later; it does not send
+the original instead. MP3 conversion is lossy, and an already compressed source
+may not become smaller at 192 kbit/s.
+
+The relay stores the uploaded copy as MP3 and serves it directly, including
+seeking, without creating another converted copy or requiring its own FFmpeg
+for that track. Titles, artists, album editions, artwork and lyrics still use
+the replicated catalog. Existing remote copies are reused; enabling/disabling
+this option applies to future uploads. To replace older remote originals, clear
+their uploaded copies from the relay dashboard and sync again within your limits.
+
 ## Schedule library uploads over time
 
 Enable **Sync the library automatically, including new tracks** to copy the
 library gradually and keep future indexed additions synced. Alternatively,
 **Queue whole library sync** requests one complete pass; that request persists
 across desktop restarts and ends when all audio copies are present remotely.
+
+To sync favorites automatically, enable **Automatically sync Liked tracks**,
+**Automatically sync Starred tracks**, or both in Settings → Remote. Each switch
+starts off. Leave whole-library sync off to limit automatic uploads to the chosen
+favorites. Enabling both includes songs with either mark, and a song marked both
+ways uploads once. Whole-library sync and a queued whole-library pass still
+include all songs.
+
+Existing favorites are picked up when enabled, and new Like/Star changes wake
+catalog synchronization automatically. Favorites use the same daily window,
+batch interval, daily quota, upload speed, file-size and server storage limits.
+Disabling a switch or removing the last qualifying mark stops its queued
+automatic uploads after the catalog refresh; transfers already underway may
+finish. Existing remote copies remain available. Manual selections and playback
+requests continue to work. Upgrade the remote server with the desktop for these
+options; an older relay reports that it needs an update.
 
 Set **Use a daily time window for library sync**, then enter local 24-hour start
 and end times. `22:00`–`06:00` permits overnight syncing. The start is included
@@ -120,8 +165,9 @@ Manual selections and web playback requests take priority and work outside the
 window and interval. Catalog updates and reconnects continue at all times.
 Transfers already underway may finish after the window closes. Disable automatic
 sync to pause its queued background work. A one-time whole-library pass also
-uses the window/interval; **Pause library sync** pauses that pass and automatic
-sync together. Disable remote library sync to stop all desktop transfers.
+uses the window/interval; **Pause library sync** pauses that pass, whole-library
+sync and both favorites switches together. Disable remote library sync to stop
+all desktop transfers.
 
 **Sync catalog now** requests only an immediate metadata refresh. New files still
 require the existing explicit desktop library scan before they can sync.
@@ -132,6 +178,7 @@ require the existing explicit desktop library scan before they can sync.
 | Combined upload rate | 1,024 KiB/s | Shared across transfers; 0 means unlimited |
 | Daily upload quota | 1,024 MiB | Audio, artwork and lyric payloads; 0 means unlimited |
 | Maximum single audio upload | 128 MiB | Also restricted by the server file/storage limits |
+| Convert non-MP3 before upload | Off | Temporary 192 kbit/s MP3 on the desktop; existing MP3 unchanged |
 | Daily sync window | Off | Applies to background library sync; local HH:MM |
 | Automatic batch interval | 0 minutes | Continuous by default; up to 1,440 minutes between batch starts |
 | Catalog refresh | 60 seconds | 15–3,600 seconds; heartbeat/upload checks run separately |
@@ -208,13 +255,14 @@ unlimited. The catalog stays complete after eviction. Active streams/conversions
 pin their files, and conversions are shared and limited to two workers. Restart
 cleanup removes abandoned upload parts; normal maintenance prunes expired copies.
 
-FFmpeg runs **on the remote server**, after an original arrives; the desktop does
-not pre-convert uploads. The first playback waits for the upload and a complete
-MP3 copy. Subsequent requests reuse that copy, which can remain playable even if
+When desktop MP3 uploads are disabled, FFmpeg runs **on the remote server** after
+an original arrives. The first compatible playback waits for the upload and a
+complete MP3 copy. Subsequent requests reuse that copy, which can remain playable even if
 the original cache entry was evicted or the desktop is offline. Conversion is
 lossy 192 kbit/s MP3; Automatic/Original modes are available for supported native
 formats. Original mode cannot play a file the browser cannot decode. Covers and
 lyrics are requested separately, with existing online-lyrics consent respected.
+Already-MP3 uploads are served directly in either playback mode.
 
 Listener logins use short-lived sessions stored in tab session storage and
 memory. Cross-origin API calls use explicit bearer credentials, without relying

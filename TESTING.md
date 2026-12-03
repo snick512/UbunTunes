@@ -14,6 +14,14 @@ MySQL/MariaDB server is not part of the suite.
 
 Coverage includes:
 
+- Pre-upload MP3 preparation from WAV, FLAC, Ogg and AAC/M4A, with FFprobe checking
+  192 kbit/s MP3; already-MP3 sources remain byte-for-byte unchanged. Tests check
+  actual loopback upload headers, correct remote paths/MIME/ranges and playback
+  without a second encode, metadata refresh/source revisions, original hashes,
+  encoded-byte quotas/file limits, and size-limited preparation. Temporary copies
+  and partial outputs must disappear after success, failed upload/conversion,
+  missing FFmpeg and cancellation. Invalid format headers/bodies are rejected;
+  older relays report the required update and never receive an unintended original.
 - Relay catalog-first replication and preserved playlist/album identities, atomic
   snapshots, publisher ownership, browser-demand audio upload/streaming, a waiting
   request completing after upload, server-side MP3 conversion and offline cache
@@ -35,6 +43,11 @@ Coverage includes:
   persisted batch intervals and one-time passes across restarts, and manual
   uploads outside those windows. The remote root page retains the shared player's
   controls and replicated theme; the desktop opens that server's player directly.
+  Favorites checks cover Liked/Starred independently and as a union, duplicate
+  prevention, newly marked songs, removing marks, disabling filters while work
+  is queued, shared schedule/quota enforcement, pause behavior and an actionable
+  error when the remote server needs an update. Native checks verify that Like/
+  Star changes wake catalog synchronization after saving their SQLite flags.
 - Real on-demand MP3 conversions from WAV, FLAC, Ogg/Vorbis, Opus, AAC/M4A and
   ADTS AAC; FFprobe confirms MP3 codec, duration, stereo and 44.1 kHz output,
   while source hashes stay unchanged. Cache tests cover shared concurrent jobs,
@@ -229,6 +242,11 @@ Use an isolated relay/profile and test music; see [RELAY.md](RELAY.md) for setup
    today's quota display. Queue whole library sync, then enable Sync the library
    automatically with a newly scanned track. Pause library sync should stop
    queued background work while manual selections still work.
+   With whole-library sync off, test Liked only, Starred only, and both: existing
+   and newly marked songs should sync within the schedule and limits, a song with
+   both marks should upload once, and unmarked songs should wait. Remove marks
+   and disable switches while uploads are queued; existing remote copies should
+   remain, and Pause library sync should clear both favorites switches.
    Fill a small server cache: full sync should preserve earlier copies;
    on-demand playback may evict idle least-recently-used copies. Clear idle
    uploads/conversions, change expiry limits, restart and inspect cleanup. Audio
@@ -238,6 +256,15 @@ Use an isolated relay/profile and test music; see [RELAY.md](RELAY.md) for setup
    must stop working. Check uploader/listener/owner keys cannot act as each other.
    Toggle usage recording and check counters. Inspect exported files and public
    API responses for local paths, private configuration and upload/admin keys.
+8. Enable Convert non-MP3 tracks to 192 kbps MP3 before upload. Sync a large FLAC/
+   WAV and verify the relay receives an MP3, charges the converted byte size and
+   serves it without another encode. Upload an existing MP3 and compare its bytes.
+   Confirm titles/artwork/lyrics and seeking on the relay player, including an
+   initial waiting stream. Compare desktop original hashes and check the private
+   upload temporary folder is empty after success, network failure, missing/bad
+   encoder, size rejection and application shutdown during preparation/upload.
+   Reapply settings and change source metadata; the saved MP3 should keep its
+   path/type/size until the source revision changes or its uploaded copy is cleared.
 
 ## Native window smoke test
 

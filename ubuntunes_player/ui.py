@@ -1138,6 +1138,9 @@ class Window(Gtk.ApplicationWindow):
 
     def flag(self, identity, field):
         self.app.db.flag(identity, field)
+        relay = getattr(self.app, "relay", None)
+        if relay:
+            relay.sync()
         if self.app.player.current and self.app.player.current.id == identity:
             self.app.player.current = self.app.db.track(identity)
             self.now_playing()

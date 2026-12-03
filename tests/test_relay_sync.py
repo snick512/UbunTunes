@@ -32,6 +32,21 @@ class RelaySyncTests(Case):
         self.settings.save(options)
         self.assertEqual(self.settings.reload(), options)
 
+    def test_favorite_sync_defaults_validation_and_saved_preferences(self):
+        defaults = normalize({})
+        self.assertFalse(defaults["relay_sync_liked"])
+        self.assertFalse(defaults["relay_sync_starred"])
+        for key in ("relay_sync_liked", "relay_sync_starred"):
+            for value in (1, "true", None, []):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    normalize({key: value})
+        options = normalize({"relay_sync_liked": True, "relay_sync_starred": True})
+        self.settings.save(options)
+        restored = self.settings.reload()
+        self.assertTrue(restored["relay_sync_liked"])
+        self.assertTrue(restored["relay_sync_starred"])
+        self.assertFalse(restored["relay_sync_all"])
+
     def test_selections_survive_restart_and_do_not_leak_to_other_servers(self):
         path = self.paths.database.parent / "relay-upload.sqlite3"
         queue = UploadQueue(path)

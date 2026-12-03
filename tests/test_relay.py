@@ -32,7 +32,7 @@ from support import Case
 from test_remote import MemorySocket
 
 
-class RelayTests(Case):
+class RelayCase(Case):
     def setUp(self):
         super().setUp()
         self.config_path = self.root / "relay.json"
@@ -123,6 +123,16 @@ class RelayTests(Case):
         for future in list(self.publisher.pending.values()):
             future.result(timeout=10)
 
+    def marked_track(self, name="song", *, liked=False, starred=False):
+        song = self.track(name)
+        # Indexing preserves user marks; set these through the normal flag API.
+        for field, enabled in (("liked", liked), ("starred", starred)):
+            if enabled:
+                self.db.flag(song.id, field)
+        return self.db.track(song.id)
+
+
+class RelayTests(RelayCase):
     def test_catalog_and_playlists_exist_before_any_audio_upload_without_local_paths(self):
         song = self.track("Song <&>", artist="The Band", album="Album", album_artist="The Band")
         playlist = self.db.playlist_save("A mix")
@@ -246,6 +256,109 @@ class RelayTests(Case):
         self.assertLessEqual(self.publisher.budget.data["bytes"], 1024**2)
         self.assertIn("daily relay upload budget", self.publisher.last_error)
 
+    def test_automatic_liked_starred_and_union_sync_only_matching_songs_once(self):
+        songs = [self.marked_track("Liked only", liked=True), self.marked_track("Starred only", starred=True),
+                 self.marked_track("Both marks", liked=True, starred=True), self.track("Unmarked")]
+        cases = ((False, False, False, ()), (True, False, False, (0, 2)),
+                 (False, True, False, (1, 2)), (True, True, False, (0, 1, 2)),
+                 (True, True, True, (0, 1, 2, 3)))
+        for liked, starred, all_tracks, indices in cases:
+            with self.subTest(liked=liked, starred=starred, all_tracks=all_tracks):
+                self.store.prune(clear=True)
+                with self.store.db() as db, db:
+                    db.execute("DELETE FROM relay_requests")
+                self.publisher.options.update(relay_sync_liked=liked, relay_sync_starred=starred, relay_sync_all=all_tracks)
+                before = self.transport.uploads
+                for _ in range(5):
+                    self.publisher.tick()
+                    self.drain()
+                with self.store.db() as db:
+                    uploaded = {row[0] for row in db.execute("SELECT id FROM relay_catalog WHERE audio_cached=1")}
+                self.assertEqual(uploaded, {songs[index].id for index in indices})
+                self.assertEqual(self.transport.uploads-before, len(indices), "A song with both marks must upload once")
+
+    def test_new_likes_sync_and_removed_likes_stop_queued_automatic_uploads(self):
+        first = self.marked_track("First liked", liked=True)
+        pending = self.marked_track("Queued liked", liked=True)
+        starred = self.marked_track("Starred", starred=True)
+        later = self.track("Like later")
+        self.publisher.options.update(relay_sync_liked=True, relay_sync_starred=True)
+        self.publisher.tick()
+        self.drain()
+        self.db.flag(pending.id, "liked")
+        self.publisher.force_catalog = True
+        self.publisher.tick()
+        self.drain()
+        with self.store.db() as db:
+            uploaded = {row[0] for row in db.execute("SELECT id FROM relay_catalog WHERE audio_cached=1")}
+        self.assertEqual(uploaded, {first.id, starred.id})
+        self.db.flag(later.id, "liked")
+        self.publisher.force_catalog = True
+        self.publisher.tick()
+        self.drain()
+        self.assertEqual(self.store.statistics()["uploaded"], 3)
+        self.publisher.queue_tracks([pending.id])
+        self.publisher.tick()
+        self.drain()
+        self.assertEqual(self.store.statistics()["uploaded"], 4, "A manual upload still works after removing a mark")
+        self.db.flag(first.id, "liked")
+        self.publisher.force_catalog = True
+        self.publisher.tick()
+        self.drain()
+        self.assertEqual(self.store.statistics()["uploaded"], 4, "Removing a mark must preserve existing remote copies")
+
+    def test_disabling_liked_sync_skips_its_pending_jobs_while_starred_sync_continues(self):
+        first = self.marked_track("First liked", liked=True)
+        self.marked_track("Pending liked", liked=True)
+        starred = self.marked_track("Starred", starred=True)
+        self.publisher.options.update(relay_sync_liked=True, relay_sync_starred=True)
+        self.publisher.tick()
+        self.drain()
+        self.publisher.options["relay_sync_liked"] = False
+        for _ in range(3):
+            self.publisher.tick()
+            self.drain()
+        with self.store.db() as db:
+            uploaded = {row[0] for row in db.execute("SELECT id FROM relay_catalog WHERE audio_cached=1")}
+        self.assertEqual(uploaded, {first.id, starred.id})
+
+    def test_favorite_sync_honors_the_window_batch_spacing_and_daily_quota(self):
+        for number in range(8):
+            self.marked_track("Favorite"+str(number), liked=number % 2 == 0, starred=number % 2 == 1)
+        self.publisher.options.update(relay_sync_liked=True, relay_sync_starred=True, relay_daily_mb=1,
+            relay_schedule_enabled=True, relay_schedule_start="22:00", relay_schedule_end="06:00", relay_sync_interval_minutes=30)
+        self.publisher.clock = lambda: datetime(2026, 12, 2, 12).timestamp()
+        self.publisher.tick()
+        self.drain()
+        self.assertEqual(self.store.statistics()["uploaded"], 0)
+        self.publisher.clock = lambda: datetime(2026, 12, 2, 23).timestamp()
+        self.publisher.tick()
+        self.drain()
+        self.assertEqual(self.store.statistics()["uploaded"], 1)
+        self.publisher.tick()
+        self.drain()
+        self.assertEqual(self.store.statistics()["uploaded"], 1, "Favorite uploads must respect the saved batch interval")
+        for _ in range(8):
+            self.publisher.outbox.defer(self.options["relay_url"], 0, now=0)
+            self.publisher.tick()
+            self.drain()
+        self.assertTrue(1 < self.store.statistics()["uploaded"] < 8)
+        self.assertLessEqual(self.publisher.budget.used(), 1024**2)
+        self.assertIn("daily relay upload budget", self.publisher.last_error)
+
+    def test_favorite_sync_reports_when_the_remote_server_needs_an_update(self):
+        self.marked_track(liked=True)
+        self.publisher.options["relay_sync_liked"] = True
+        original = self.transport.json
+        def legacy(path, data=None):
+            result = original(path, data)
+            if path == "/uplink/poll":
+                result.pop("favorite_sync", None)
+            return result
+        with patch.object(self.transport, "json", side_effect=legacy), self.assertRaisesRegex(RelayError, "Update the remote"):
+            self.publisher.tick()
+        self.assertEqual(self.transport.uploads, 0)
+
     def test_manual_selections_sync_outside_schedule_with_art_lyrics_and_own_web_player(self):
         song = self.track("Selected", artist="The Band", lyrics="Local lyrics")
         cover = self.root / "cover.png"
@@ -359,13 +472,15 @@ class RelayTests(Case):
 
     def test_pause_library_sync_retains_the_ability_to_sync_selected_songs(self):
         songs = [self.track("pause"+str(index)) for index in range(2)]
-        self.publisher.options["relay_sync_all"] = True
+        self.publisher.options.update(relay_sync_all=True, relay_sync_liked=True, relay_sync_starred=True)
         self.publisher.full_once = True
         client = RelayClient(self.paths)
         client.publisher = self.publisher
         client.pause_library()
         self.assertFalse(self.publisher.full_once)
         self.assertFalse(self.publisher.options["relay_sync_all"])
+        self.assertFalse(self.publisher.options["relay_sync_liked"])
+        self.assertFalse(self.publisher.options["relay_sync_starred"])
         self.publisher.tick()
         self.drain()
         self.assertEqual(self.store.statistics()["uploaded"], 0)
@@ -591,3 +706,14 @@ class RelayTests(Case):
         self.assertEqual(service.store.statistics()["uploaded"], 2)
         code, _, body = browser(f"/stream/{selected.id}?media={media}")
         self.assertEqual((code, body), (200, Path(selected.path).read_bytes()))
+        if shutil.which("ffmpeg"):
+            converted = self.track("Live MP3 upload")
+            self.publisher.options["relay_upload_mp3"] = True
+            self.publisher.queue_tracks([converted.id])
+            self.publisher.tick()
+            self.drain()
+            code, headers, body = browser(f"/stream/{converted.id}?format=mp3&media={media}")
+            self.assertEqual((code, headers["Content-Type"]), (200, "audio/mpeg"))
+            self.assertTrue(body.startswith(b"ID3"))
+            self.assertEqual(service.transcodes.statistics()["files"], 0)
+            self.assertEqual(list((self.paths.cache / "relay-upload").iterdir()), [])

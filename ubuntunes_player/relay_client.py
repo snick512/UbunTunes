@@ -1,5 +1,6 @@
 """Desktop publisher: outbound catalog sync, upload requests and transfer budgets."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 import io
@@ -19,6 +20,7 @@ from .library import Cancelled
 from .relay_protocol import RELAY_DEFAULTS, catalog_record, digest
 from .relay_sync import UploadQueue, window_open
 from .relay_transport import RelayError, RelayTransport
+from .transcode import TranscodeError, TranscodeSizeError, temporary_mp3
 
 
 class TransferBudget:
@@ -141,6 +143,10 @@ class Publisher:
         snapshot = digest((records, playlists, theme))
         hello = self.transport.json("/uplink/poll", {"source": self.source, "limit": 0})
         self.caps = hello
+        if (self.options["relay_sync_liked"] or self.options["relay_sync_starred"]) and hello.get("favorite_sync") is not True:
+            raise RelayError("Update the remote UbunTunes server to enable automatic Liked/Starred syncing.", 409)
+        if self.options["relay_upload_mp3"] and hello.get("mp3_upload") is not True:
+            raise RelayError("Update the remote UbunTunes server to receive desktop-converted MP3 uploads.", 409)
         if hello.get("catalog_digest") != snapshot:
             self.status(f"Replicating the library catalog · {len(records):,} songs…")
             self.transport.json("/uplink/catalog/begin", {"source": self.source, "snapshot": snapshot})
@@ -158,7 +164,7 @@ class Publisher:
                                                           "playlists": playlists, "theme": theme})
         self.digest, self.last_catalog, self.force_catalog = snapshot, time.monotonic(), False
 
-    def _open(self, track, kind):
+    def _open(self, track, kind, *, check_limit=True):
         if kind == "lyrics":
             text = self.providers.lyrics(track, self.options, self.cancel) if self.providers else track.lyrics
             raw = text.encode("utf-8")
@@ -173,12 +179,29 @@ class Publisher:
                     (track.mtime and info.st_mtime_ns//1000 != track.mtime)):
                 raise RelayError("The music file changed. Run a desktop library scan before uploading it.", 409)
             maximum = min(self.options["relay_max_upload_mb"], self.caps.get("max_upload_mb", 128))*1024**2 if kind == "audio" else 16*1024**2
-            if info.st_size > maximum:
+            if check_limit and info.st_size > maximum:
                 raise RelayError("This file exceeds the configured relay upload size limit.", 413)
             return os.fdopen(descriptor, "rb"), info.st_size
         except Exception:
             os.close(descriptor)
             raise
+
+    @contextmanager
+    def _payload(self, track, kind):
+        convert = kind == "audio" and self.options["relay_upload_mp3"] and Path(track.path).suffix.lower() != ".mp3"
+        handle, size = self._open(track, kind, check_limit=not convert)
+        with handle:
+            if not convert:
+                yield handle, size, "original"
+                return
+            original = os.fstat(handle.fileno())
+            maximum = min(self.options["relay_max_upload_mb"], self.caps.get("max_upload_mb", 128))*1024**2
+            self.status("Preparing a temporary 192 kbps MP3 for remote upload…")
+            with temporary_mp3(handle, self.paths.cache / "relay-upload", self.cancel, maximum) as converted:
+                after = os.fstat(handle.fileno())
+                if (original.st_size, original.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                    raise RelayError("The music file changed during conversion. Run a desktop library scan and retry.", 409)
+                yield converted, os.fstat(converted.fileno()).st_size, "mp3-192k"
 
     def upload(self, job):
         charged = 0
@@ -194,8 +217,7 @@ class Publisher:
             if revision != job["revision"]:
                 self.force_catalog = True
                 raise RelayError("The catalog changed. Synchronizing the current metadata before retrying.", 409)
-            handle, size = self._open(track, job["kind"])
-            with handle:
+            with self._payload(track, job["kind"]) as (handle, size, audio_format):
                 day = self.budget.reserve(size, self.options["relay_daily_mb"])
                 charged = size
                 def before_chunk(length, _):
@@ -205,17 +227,19 @@ class Publisher:
                 class Chunked:
                     def read(self, wanted):
                         return handle.read(min(wanted, chunk_size))
-                _, sent = self.transport.upload(f"/uplink/upload/{track.id}?kind={job['kind']}", Chunked(), size,
-                    {"X-UbunTunes-Revision": revision, "X-UbunTunes-Sync": "full" if job.get("bulk") else "demand"}, before_chunk)
+                headers = {"X-UbunTunes-Revision": revision, "X-UbunTunes-Sync": "full" if job.get("bulk") else "demand"}
+                if audio_format != "original":
+                    headers["X-UbunTunes-Audio-Format"] = audio_format
+                _, sent = self.transport.upload(f"/uplink/upload/{track.id}?kind={job['kind']}", Chunked(), size, headers, before_chunk)
                 self.last_error = ""
         except Exception as error:
             sent = getattr(error, "sent", sent)
             if isinstance(error, Cancelled) or self.cancel.is_set():
                 return
-            message = str(error) if isinstance(error, RelayError) else "The desktop could not read or upload this file. Reconnect its drive and check the relay connection."
+            message = str(error) if isinstance(error, (RelayError, TranscodeError)) else "The desktop could not read or upload this file. Reconnect its drive and check the relay connection."
             self.status(message)
             self.last_error = message
-            retry = 3600 if getattr(error, "status", 0) in (413, 429, 507) else 30
+            retry = 3600 if getattr(error, "status", 0) in (413, 429, 507) or isinstance(error, TranscodeSizeError) else 30
             try:
                 self.transport.json("/uplink/result", {"id": job["id"], "kind": job["kind"], "revision": job["revision"],
                                                        "error": message, "retry": retry})
@@ -236,9 +260,12 @@ class Publisher:
         in_window = window_open(self.options, datetime.fromtimestamp(now).astimezone())
         next_batch = self.outbox.next_batch(self.server_url)
         interval = self.options["relay_sync_interval_minutes"]*60
-        wanted = self.options["relay_sync_all"] or self.full_once
-        full = bool(wanted and in_window and (not interval or now >= next_batch))
-        response = self.transport.json("/uplink/poll", {"source": self.source, "limit": slots, "full": full})
+        all_tracks = self.options["relay_sync_all"] or self.full_once
+        wanted = all_tracks or self.options["relay_sync_liked"] or self.options["relay_sync_starred"]
+        ready = in_window and (not interval or now >= next_batch)
+        response = self.transport.json("/uplink/poll", {"source": self.source, "limit": slots,
+            "full": bool(all_tracks and ready), "liked": self.options["relay_sync_liked"] and ready,
+            "starred": self.options["relay_sync_starred"] and ready})
         self.caps = response
         if response.get("catalog_digest") != self.digest:
             self.force_catalog = True
@@ -344,7 +371,8 @@ class RelayClient:
     def pause_library(self):
         if self.publisher:
             self.publisher.full_once = False
-            self.publisher.options["relay_sync_all"] = False
+            for key in ("relay_sync_all", "relay_sync_liked", "relay_sync_starred"):
+                self.publisher.options[key] = False
             self.publisher.wake.set()
 
     def progress(self):

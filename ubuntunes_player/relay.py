@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 from .config import atomic_write, normalize
 from .database import Database
 from .lyrics import display_lyrics
-from .remote import ASSETS, _Access, _Handler, _HTTPServer, _RequestError
+from .remote import ASSETS, MIME, _Access, _Handler, _HTTPServer, _RequestError
 from .remote_auth import hash_password
 from .relay_protocol import api_url
 from .relay_store import RelayStore, StoreError
@@ -154,11 +154,13 @@ class RelayHandler(_Handler):
                     raise _RequestError(400, "Use a known upload length.")
                 result = self.server.store.receive(int(match[1]), self.params.get("kind", ["audio"])[0],
                     self.headers.get("X-UbunTunes-Revision", ""), self.rfile, length,
-                    bulk=self.headers.get("X-UbunTunes-Sync") == "full", cancel=self.server.cancel)
+                    bulk=self.headers.get("X-UbunTunes-Sync") == "full", cancel=self.server.cancel,
+                    audio_format=self.headers.get("X-UbunTunes-Audio-Format", "original"))
             else:
                 data = self._json_body()
                 if self.route == "/uplink/poll":
-                    result = self.server.store.heartbeat(data.get("source"), data.get("full") is True, data.get("limit", 1))
+                    result = self.server.store.heartbeat(data.get("source"), data.get("full") is True, data.get("limit", 1),
+                        liked=data.get("liked") is True, starred=data.get("starred") is True)
                 elif self.route == "/uplink/queue":
                     result = self.server.store.queue_tracks(data.get("source"), data.get("ids"))
                 elif self.route == "/uplink/catalog/begin":
@@ -238,17 +240,24 @@ class RelayHandler(_Handler):
     def _audio_open(self, track, profile):
         key = self.server.store.encoded(track.id)
         if profile == "mp3" and self.server.transcodes.contains(key):
+            self._stream_mime = "audio/mpeg"
             with self.server.transcodes.lease_existing(key, self._require_login) as handle:
                 yield handle
             return
         with self.server.store.lease(track.id, "audio", self.server.cancel, self._require_login) as path:
             track = replace(track, path=str(path))
-            with super()._audio_open(track, profile) as handle:
-                if profile == "mp3":
+            already_mp3 = path.suffix.lower() == ".mp3"
+            self._stream_mime = "audio/mpeg" if already_mp3 or profile == "mp3" else MIME.get(path.suffix[1:], "application/octet-stream")
+            opening = self._open(path) if already_mp3 else super()._audio_open(track, profile)
+            with opening as handle:
+                if profile == "mp3" and not already_mp3:
                     descriptor, key = self.server.transcodes._source(track.path)
                     os.close(descriptor)
                     self.server.store.encoded(track.id, key, revision=path.stem)
                 yield handle
+
+    def _audio_mime(self, track, converted):
+        return self._stream_mime
 
 
 class RelayHTTPServer(_HTTPServer):

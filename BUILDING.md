@@ -138,6 +138,12 @@ Configure daily time windows, batch intervals, quota and upload limits there for
 gradual library uploads. Upgrade the remote package alongside the desktop for
 manual-queue API support.
 
+Settings → Remote can also convert non-MP3 uploads to **192 kbps MP3** before
+sending them. That option needs FFmpeg with `libmp3lame` on the desktop; the
+relay then serves those MP3 uploads directly. Temporary upload copies are
+deleted after every attempt. The desktop's originals and web-playback cache
+are preserved. Upgrade both desktop and relay for this upload format support.
+
 For an optional separate static host, export the browser player:
 
 ```sh

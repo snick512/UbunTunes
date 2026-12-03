@@ -10,6 +10,8 @@ from urllib.parse import urlsplit, urlunsplit
 RELAY_DEFAULTS = {
     "relay_enabled": False, "relay_url": "", "relay_upload_key": "",
     "relay_sync_all": False, "relay_upload_workers": 1, "relay_upload_kbps": 1024,
+    "relay_sync_liked": False, "relay_sync_starred": False,
+    "relay_upload_mp3": False,
     "relay_daily_mb": 1024, "relay_max_upload_mb": 128, "relay_metadata_seconds": 60,
     "relay_schedule_enabled": False, "relay_schedule_start": "00:00", "relay_schedule_end": "00:00",
     "relay_sync_interval_minutes": 0,
@@ -54,7 +56,7 @@ def api_url(value, *, secure=False, empty=True, origin=False):
 
 
 def validate_relay(options):
-    for key in ("relay_enabled", "relay_sync_all", "relay_schedule_enabled"):
+    for key in ("relay_enabled", "relay_sync_all", "relay_sync_liked", "relay_sync_starred", "relay_schedule_enabled", "relay_upload_mp3"):
         if type(options[key]) is not bool:
             raise ValueError(f"{key} must be true or false.")
     options["relay_url"] = api_url(options["relay_url"], secure=True)

@@ -99,7 +99,7 @@ class RelayStore:
         return {"ok": True}
 
     def _paths(self, record):
-        audio = self.directory / "media" / str(record["id"]) / (record["revision"]+"."+record["extension"])
+        audio = self.directory / "media" / str(record["id"]) / (record["revision"]+"."+record.get("stored_extension", record["extension"]))
         art = self.directory / "art" / str(record["id"]) / (record["art_revision"]+".img") if record["art_revision"] else None
         return audio, art
 
@@ -115,14 +115,19 @@ class RelayStore:
                 old = db.execute("SELECT c.data,c.lyrics_ready,c.encoded_key,t.lyrics FROM relay_catalog c JOIN tracks t ON t.id=c.id WHERE c.id=?",
                                  (record["id"],)).fetchone()
                 previous = json.loads(old[0]) if old else {}
+                same_audio = previous.get("revision") == record["revision"]
+                if same_audio:
+                    for key in ("stored_extension", "stored_size"):
+                        if key in previous:
+                            record[key] = previous[key]
                 audio, art = self._paths(record)
                 same_lyrics = previous.get("lyrics_revision") == record["lyrics_revision"]
                 track = Track(id=record["id"], path=str(audio), title=record["title"], artist=record["artist"],
                     album_artist=record["album_artist"], album=record["album"], genre=record["genre"],
                     year=record["year"], track_no=record["track_no"], disc_no=record["disc_no"],
-                    duration_ms=record["duration_ms"], size=record["size"], mtime=record["mtime"],
+                    duration_ms=record["duration_ms"], size=record.get("stored_size", record["size"]), mtime=record["mtime"],
                     liked=int(bool(record["liked"])), starred=int(bool(record["starred"])),
-                    mbid="relay:"+record["album_id"], filetype=record["extension"],
+                    mbid="relay:"+record["album_id"], filetype=audio.suffix[1:],
                     art_path=str(art) if art else "", lyrics=old[3] if old and same_lyrics else "",
                     available=int(self._regular(audio)))
                 fields = asdict(track)
@@ -130,7 +135,7 @@ class RelayStore:
                 updates = [name for name in fields if name not in ("id", "play_count", "last_played", "added")]
                 db.execute(f"INSERT INTO tracks({','.join(fields)}) VALUES({','.join('?' for _ in fields)}) "
                     f"ON CONFLICT(id) DO UPDATE SET {','.join(name+'=excluded.'+name for name in updates)}", tuple(fields.values()))
-                encoded = old[2] if old and previous.get("revision") == record["revision"] else ""
+                encoded = old[2] if old and same_audio else ""
                 db.execute("INSERT OR REPLACE INTO relay_catalog VALUES(?,?,?,?,?)", (record["id"], json.dumps(record),
                     int(self._regular(audio)), int(bool(old and same_lyrics and old[1])), encoded))
                 if previous and previous.get("revision") != record["revision"]:
@@ -210,22 +215,26 @@ class RelayStore:
             self.changed.notify_all()
         return {"ok": True, "queued": len(set(ids))}
 
-    def heartbeat(self, source, full=False, limit=1):
+    def heartbeat(self, source, full=False, limit=1, *, liked=False, starred=False):
         with self.changed, self.db() as db, db:
             self._publisher(db, source)
             active = db.execute("SELECT COUNT(*) FROM relay_requests WHERE status='uploading' AND lease_until>?", (time.time(),)).fetchone()[0]
             limit = min(max(int(limit), 0), max(0, self.settings["upload_slots"]-active))
-            if full and limit:
+            eligible = "(? OR (? AND t.liked<>0) OR (? AND t.starred<>0))"
+            filters = (bool(full), bool(liked), bool(starred))
+            if (full or liked or starred) and limit:
                 # A batch of oversized/deferred songs must not starve later songs.
-                for row in db.execute("SELECT c.id FROM relay_catalog c LEFT JOIN relay_requests r "
+                for row in db.execute("SELECT c.id FROM relay_catalog c JOIN tracks t ON t.id=c.id LEFT JOIN relay_requests r "
                                       "ON r.track_id=c.id AND r.kind='audio' WHERE c.audio_cached=0 "
-                                      "AND (r.track_id IS NULL OR r.retry_at<=?) ORDER BY c.id LIMIT 100",
-                                      (time.time(),)).fetchall():
+                                      "AND "+eligible+" AND (r.track_id IS NULL OR r.retry_at<=?) ORDER BY c.id LIMIT 100",
+                                      (*filters, time.time())).fetchall():
                     self._enqueue(db, row[0], "audio", 1)
             now = time.time()
-            rows = db.execute("SELECT * FROM relay_requests WHERE (status IN ('queued','error') OR (status='uploading' AND lease_until<?)) "
-                              "AND retry_at<=? AND (priority=0 OR ?) ORDER BY priority,track_id,kind LIMIT ?",
-                              (now, now, bool(full), limit)).fetchall()
+            rows = db.execute("SELECT r.* FROM relay_requests r JOIN tracks t ON t.id=r.track_id "
+                              "WHERE (r.status IN ('queued','error') OR (r.status='uploading' AND r.lease_until<?)) "
+                              "AND r.retry_at<=? AND (r.priority=0 OR "+eligible+") "
+                              "ORDER BY r.priority,r.track_id,r.kind LIMIT ?",
+                              (now, now, *filters, limit)).fetchall()
             jobs = []
             for row in rows:
                 db.execute("UPDATE relay_requests SET status='uploading',lease_until=? WHERE track_id=? AND kind=?",
@@ -234,7 +243,8 @@ class RelayStore:
             stats = db.execute("SELECT COUNT(*),COALESCE(SUM(audio_cached),0) FROM relay_catalog").fetchone()
             self.changed.notify_all()
             return {"jobs": jobs, "catalog_digest": self._meta(db, "catalog_digest"), "tracks": stats[0], "uploaded": stats[1],
-                    "max_upload_mb": min(self.settings["max_upload_mb"], self.settings["storage_mb"]), "upload_slots": self.settings["upload_slots"]}
+                    "max_upload_mb": min(self.settings["max_upload_mb"], self.settings["storage_mb"]),
+                    "upload_slots": self.settings["upload_slots"], "favorite_sync": True, "mp3_upload": True}
 
     def report(self, track_id, kind, revision, message, retry=60):
         if (type(track_id) is not int or track_id < 1 or kind not in KINDS
@@ -353,9 +363,12 @@ class RelayStore:
                             and stat.S_ISREG(path.lstat().st_mode)):
                         path.unlink(missing_ok=True)
 
-    def receive(self, track_id, kind, revision, stream, length, bulk=False, cancel=None):
+    def receive(self, track_id, kind, revision, stream, length, bulk=False, cancel=None, audio_format="original"):
         if kind not in KINDS or not HASH.fullmatch(revision):
             raise StoreError("Invalid upload target.")
+        if audio_format not in ("original", "mp3-192k") or (audio_format != "original" and kind != "audio"):
+            raise StoreError("Unsupported upload audio format.")
+        converted = audio_format == "mp3-192k"
         maximum = {"audio": self.settings["max_upload_mb"]*1024**2, "art": 16*1024**2, "lyrics": 1024**2}[kind]
         if not 0 <= length <= maximum or (kind != "lyrics" and length == 0):
             raise StoreError("This upload exceeds the relay's per-file limit.", 413)
@@ -371,7 +384,7 @@ class RelayStore:
                 expected = record[{"audio": "revision", "art": "art_revision", "lyrics": "lyrics_revision"}[kind]]
                 if revision != expected:
                     raise StoreError("The song changed. Refresh the replicated catalog before uploading.", 409)
-                if kind == "audio" and record["size"] and length != record["size"]:
+                if kind == "audio" and not converted and record["size"] and length != record["size"]:
                     raise StoreError("The source file changed. Rescan the desktop library before uploading it.", 409)
                 self._evict(required=length, bulk=bulk)
                 if shutil.disk_usage(self.directory).free < self.reserved+length+8*1024**2:
@@ -379,7 +392,8 @@ class RelayStore:
                 self.reserved += length
                 self.active_uploads += 1
                 reserved = True
-                target = self._paths(record)[0 if kind == "audio" else 1] if kind != "lyrics" else None
+                target_record = {**record, "stored_extension": "mp3" if converted else record["extension"]}
+                target = self._paths(target_record)[0 if kind == "audio" else 1] if kind != "lyrics" else None
                 parent = target.parent if target else self.directory / "incoming"
                 if parent is None:
                     raise StoreError("This song has no artwork.", 404)
@@ -417,6 +431,11 @@ class RelayStore:
                     db.execute("UPDATE tracks SET lyrics=? WHERE id=?", (text, track_id))
                     db.execute("UPDATE relay_catalog SET lyrics_ready=1 WHERE id=?", (track_id,))
                 else:
+                    if converted:
+                        with open(temporary, "rb") as audio:
+                            magic = audio.read(3)
+                        if not (magic == b"ID3" or (len(magic) >= 2 and magic[0] == 0xff and magic[1] & 0xe0 == 0xe0)):
+                            raise StoreError("The converted upload is not an MP3 file.")
                     if kind == "art":
                         with open(temporary, "rb") as image:
                             magic = image.read(12)
@@ -426,8 +445,13 @@ class RelayStore:
                     os.replace(temporary, target)
                     temporary = None
                     if kind == "audio":
-                        db.execute("UPDATE relay_catalog SET audio_cached=1 WHERE id=?", (track_id,))
-                        db.execute("UPDATE tracks SET available=1 WHERE id=?", (track_id,))
+                        previous_audio = self._paths(current)[0]
+                        current.update(stored_extension=target.suffix[1:], stored_size=length)
+                        db.execute("UPDATE relay_catalog SET audio_cached=1,data=?,encoded_key='' WHERE id=?", (json.dumps(current), track_id))
+                        db.execute("UPDATE tracks SET available=1,path=?,filetype=?,size=? WHERE id=?",
+                                   (str(target), target.suffix[1:], length, track_id))
+                        if previous_audio != target and not self.pins.get(str(previous_audio)):
+                            previous_audio.unlink(missing_ok=True)
                 db.execute("DELETE FROM relay_requests WHERE track_id=? AND kind=? AND revision=?", (track_id, kind, revision))
                 self.changed.notify_all()
                 received = True

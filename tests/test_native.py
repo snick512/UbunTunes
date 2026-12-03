@@ -16,6 +16,18 @@ from test_player import FakeBackend
 
 
 class NativeContractTests(Case):
+    def test_liking_and_starring_wake_catalog_sync_after_saving_the_mark(self):
+        song = self.track()
+        seen = []
+        def sync():
+            saved = self.db.track(song.id)
+            seen.append((saved.liked, saved.starred))
+        app = SimpleNamespace(db=self.db, player=SimpleNamespace(current=None), relay=SimpleNamespace(sync=sync))
+        owner = SimpleNamespace(app=app, refresh=lambda: None)
+        for field in ("liked", "starred", "liked"):
+            Window.flag(owner, song.id, field)
+        self.assertEqual(seen, [(1, 0), (1, 1), (0, 1)])
+        self.assertIsNone(app.player.current)
     def test_song_context_menu_queues_the_selection_for_remote_sync_without_playback(self):
         songs = [self.track("remote"+str(index)) for index in range(2)]
         queued, statuses, errors, actions = [], [], [], {}

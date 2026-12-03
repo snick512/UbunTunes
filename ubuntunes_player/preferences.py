@@ -427,8 +427,13 @@ class Preferences(Gtk.Dialog):
         key = self._entry(page, "Desktop upload key (from the server configuration)", "relay_upload_key")
         key.set_visibility(False)
         key.set_input_purpose(Gtk.InputPurpose.PASSWORD)
+        self._switch(page, "Convert non-MP3 tracks to 192 kbps MP3 before upload", "relay_upload_mp3")
+        page.pack_start(text_label("Space saver: FFmpeg on this desktop prepares a temporary MP3 for each non-MP3 audio upload. Existing MP3 files are sent unchanged. Temporary copies are deleted after upload, failure or cancellation; your originals stay untouched. Quotas and file limits count the uploaded copy. Existing remote copies are reused.", "muted", True), False, False, 0)
         page.pack_start(text_label("Automatic library sync", "subtitle"), False, False, 0)
         self._switch(page, "Sync the library automatically, including new tracks", "relay_sync_all")
+        self._switch(page, "Automatically sync Liked tracks", "relay_sync_liked")
+        self._switch(page, "Automatically sync Starred tracks", "relay_sync_starred")
+        page.pack_start(text_label("With whole-library sync off, choose Liked, Starred, or both to sync just those favorites. New marks are picked up automatically. These options use the same schedule and upload limits; removing a mark leaves existing remote copies intact.", "muted", True), False, False, 0)
         self._switch(page, "Use a daily time window for library sync", "relay_schedule_enabled")
         self._entry(page, "Start time (local, 24-hour HH:MM)", "relay_schedule_start")
         self._entry(page, "End time (local, 24-hour HH:MM)", "relay_schedule_end")
@@ -485,7 +490,8 @@ class Preferences(Gtk.Dialog):
             self.update_relay_status()
 
     def pause_relay_sync(self):
-        self.fields["relay_sync_all"][0].set_active(False)
+        for key in ("relay_sync_all", "relay_sync_liked", "relay_sync_starred"):
+            self.fields[key][0].set_active(False)
         if self.apply() and self.app.relay:
             try:
                 self.app.relay.pause_library()

@@ -513,7 +513,7 @@ class _Handler(BaseHTTPRequestHandler):
                 if mime is None:
                     raise _RequestError(404, "Artwork is unavailable.")
             else:
-                mime = "audio/mpeg" if converted else MIME.get(Path(path).suffix.lower()[1:], "application/octet-stream")
+                mime = self._audio_mime(track, converted)
             start, end, status = 0, size-1, 200
             headers = {"Accept-Ranges": "bytes"}
             requested = self.headers.get("Range") if not artwork else None
@@ -549,6 +549,9 @@ class _Handler(BaseHTTPRequestHandler):
     def _audio_open(self, track, profile):
         return (self.server.transcodes.lease(track, self.server.cancel, self._require_login)
                 if profile == "mp3" else self._open(track.path))
+
+    def _audio_mime(self, track, converted):
+        return "audio/mpeg" if converted else MIME.get(Path(track.path).suffix.lower()[1:], "application/octet-stream")
 
 
 class RemoteServer:

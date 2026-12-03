@@ -274,7 +274,14 @@ then right-click any song or selection → **Sync to remote server**. Manual
 selections, indexed covers and local lyrics queue immediately and survive
 connection failures/restarts. Choose a daily local-time window and automatic
 batch interval to spread library syncing over time, with a shared daily quota,
-upload speed and per-file limit. **Open remote web player** opens the server's
+upload speed and per-file limit. Enable **Automatically sync Liked tracks** and/or
+**Automatically sync Starred tracks** to copy those favorites as you mark them,
+without enabling whole-library sync. Songs marked both ways upload once.
+Optionally **convert non-MP3 tracks to 192 kbps MP3 before upload** on the desktop
+to save remote storage and bandwidth. Original files stay untouched; temporary
+upload copies are deleted after success, failure or cancellation. Existing MP3s
+are sent unchanged. This needs FFmpeg on the desktop and an updated relay.
+**Open remote web player** opens the server's
 own player with matching colors, playlists, shuffle/repeat, lyrics and phone
 media controls. See [RELAY.md](RELAY.md) for setup and scheduling. The direct
 local-server option below remains independently available.

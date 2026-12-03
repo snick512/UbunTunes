@@ -26,6 +26,77 @@ class TranscodeError(Exception):
     """Safe to display in Settings or an authenticated browser."""
 
 
+class TranscodeSizeError(TranscodeError):
+    """The converted copy exceeded its configured size limit."""
+
+
+def encode_mp3(descriptor, destination, cancel, executable, *, timeout=600, maximum=2*1024**3):
+    """Encode a 192 kbit/s copy, consuming the source descriptor on every exit."""
+    destination = Path(destination)
+    name = None
+    process = None
+    try:
+        if cancel.is_set():
+            raise Cancelled("Audio conversion cancelled")
+        if shutil.disk_usage(destination.parent).free < 16*1024**2:
+            raise TranscodeError("Not enough free disk space for audio conversion. Clear the transcoded cache or free some space.")
+        output, name = tempfile.mkstemp(prefix="."+destination.stem+".", suffix=".part", dir=destination.parent)
+        os.close(output)
+        command = [executable, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+            "-protocol_whitelist", "file,pipe", "-threads", "1", "-i", f"/proc/self/fd/{descriptor}",
+            "-map", "0:a:0", "-vn", "-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1",
+            "-c:a", "libmp3lame", "-b:a", "192k", "-ar", "44100", "-ac", "2", "-threads", "1",
+            "-filter_threads", "1", "-write_xing", "1", "-id3v2_version", "3", "-f", "mp3", name]
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, pass_fds=(descriptor,))
+        deadline = time.monotonic()+timeout
+        while process.poll() is None:
+            if cancel.wait(.1):
+                raise Cancelled("Audio conversion cancelled")
+            if time.monotonic() > deadline:
+                raise TranscodeError("Audio conversion took too long. Try a shorter track or the original audio mode.")
+            if os.stat(name).st_size > maximum:
+                raise TranscodeSizeError("The converted MP3 exceeds the configured file size limit.")
+            if shutil.disk_usage(destination.parent).free < 8*1024**2:
+                raise TranscodeError("Audio conversion stopped because its output exceeded the available storage limit.")
+        if cancel.is_set():
+            raise Cancelled("Audio conversion cancelled")
+        if os.stat(name).st_size > maximum:
+            raise TranscodeSizeError("The converted MP3 exceeds the configured file size limit.")
+        if process.returncode or os.stat(name).st_size == 0:
+            raise TranscodeError("FFmpeg could not convert this track. Check that this FFmpeg build supports its codec and the libmp3lame encoder.")
+        os.replace(name, destination)
+        name = None
+    except OSError:
+        raise TranscodeError("Audio conversion could not access FFmpeg or its cache. Check permissions and free disk space.") from None
+    finally:
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        os.close(descriptor)
+        if name:
+            Path(name).unlink(missing_ok=True)
+
+
+@contextmanager
+def temporary_mp3(source, directory, cancel, maximum):
+    """Keep an upload copy only while its caller is sending it, including errors."""
+    executable = shutil.which("ffmpeg")
+    if not executable:
+        raise TranscodeError("Install FFmpeg on the desktop to convert tracks to 192 kbps MP3 before uploading.")
+    directory = Path(directory)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="upload-", dir=directory) as folder:
+        path = Path(folder) / "track.mp3"
+        encode_mp3(os.dup(source.fileno()), path, cancel, executable, maximum=maximum)
+        with path.open("rb") as handle:
+            yield handle
+
+
 @dataclass
 class _Job:
     cancel: threading.Event = field(default_factory=threading.Event)
@@ -256,51 +327,8 @@ class TranscodeCache:
                     self._prune()
 
     def _encode(self, descriptor, key, cancel, executable):
-        name = None
-        process = None
-        try:
-            if cancel.is_set():
-                raise Cancelled("Audio conversion cancelled")
-            if shutil.disk_usage(self.directory).free < 16*1024**2:
-                raise TranscodeError("Not enough free disk space for audio conversion. Clear the transcoded cache or free some space.")
-            output, name = tempfile.mkstemp(prefix="."+key+".", suffix=".part", dir=self.directory)
-            os.close(output)
-            command = [executable, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                "-protocol_whitelist", "file,pipe", "-threads", "1", "-i", f"/proc/self/fd/{descriptor}",
-                "-map", "0:a:0", "-vn", "-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1",
-                "-c:a", "libmp3lame", "-b:a", "192k", "-ar", "44100", "-ac", "2", "-threads", "1",
-                "-filter_threads", "1", "-write_xing", "1", "-id3v2_version", "3", "-f", "mp3", name]
-            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL, pass_fds=(descriptor,))
-            deadline = time.monotonic()+self.TIMEOUT
-            while process.poll() is None:
-                if cancel.wait(.1):
-                    raise Cancelled("Audio conversion cancelled")
-                if time.monotonic() > deadline:
-                    raise TranscodeError("Audio conversion took too long. Try a shorter track or the original audio mode.")
-                if os.stat(name).st_size > self.MAX_OUTPUT or shutil.disk_usage(self.directory).free < 8*1024**2:
-                    raise TranscodeError("Audio conversion stopped because its output exceeded the available storage limit.")
-            if cancel.is_set():
-                raise Cancelled("Audio conversion cancelled")
-            if os.stat(name).st_size > self.MAX_OUTPUT:
-                raise TranscodeError("Audio conversion exceeded the maximum output size.")
-            if process.returncode or os.stat(name).st_size == 0:
-                raise TranscodeError("FFmpeg could not convert this track. Check that this FFmpeg build supports its codec and the libmp3lame encoder.")
-            os.replace(name, self.directory / (key+".mp3"))
-            name = None
-        except OSError:
-            raise TranscodeError("Audio conversion could not access FFmpeg or its cache. Check permissions and free disk space.") from None
-        finally:
-            if process is not None and process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=1)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
-            os.close(descriptor)
-            if name:
-                Path(name).unlink(missing_ok=True)
+        encode_mp3(descriptor, self.directory / (key+".mp3"), cancel, executable,
+                   timeout=self.TIMEOUT, maximum=self.MAX_OUTPUT)
 
     def error_for(self, track):
         descriptor, key = self._source(track.path)
