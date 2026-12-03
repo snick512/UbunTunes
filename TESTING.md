@@ -14,6 +14,26 @@ MySQL/MariaDB server is not part of the suite.
 
 Coverage includes:
 
+- Oldest-upload-first cycling during background/manual playback preparation,
+  pinned audio/artwork protection, immediate cap reductions, parallel upload
+  reservations, free-disk reserve enforcement and rejection of impossible
+  uploads without losing retained copies. A library larger than its media budget
+  completes one pass without repeated upload churn and can fetch evicted tracks
+  again on demand. Tests migrate legacy catalog/queue/usage/staging data, check
+  database integrity and bound Python cleanup allocations for 6,000 tracks.
+  Browser dashboard checks convert a 5 GB cap into MiB without exceeding it and
+  preserve unchanged limits. Appearance checks cover black/pink defaults, light
+  mode and existing explicit color selections. Migration interruption checks
+  preserve already copied staging/state and complete retirement after restart.
+- Upcoming-song reservations preserve actual Shuffle order, history, exclusions,
+  repeat boundaries and sequential playback without recording unplayed songs.
+  Browser checks exercise buffered element handoff, permission fallback, stale
+  plan cleanup, hidden password controls and password confirmation/sign-out.
+  Relay checks cover prioritized uploads, bounded/authenticated preparation,
+  pinned current tracks, expiry/cancellation, cache cleanup and manual-request
+  preservation. Password changes are exercised against real local TCP and relay
+  handlers, including current-password checks, hash persistence, revocation,
+  disabled-login rejection, rate limits and external configuration conflicts.
 - Pre-upload MP3 preparation from WAV, FLAC, Ogg and AAC/M4A, with FFprobe checking
   192 kbit/s MP3; already-MP3 sources remain byte-for-byte unchanged. Tests check
   actual loopback upload headers, correct remote paths/MIME/ranges and playback
@@ -265,6 +285,27 @@ Use an isolated relay/profile and test music; see [RELAY.md](RELAY.md) for setup
    encoder, size rejection and application shutdown during preparation/upload.
    Reapply settings and change source metadata; the saved MP3 should keep its
    path/type/size until the source revision changes or its uploaded copy is cleared.
+9. Enable upcoming preparation at depths 1 and 5. Play with Shuffle and inspect
+   uploads while the current song plays; the first prepared song must be the one
+   Next/automatic advance plays. Check repeat/history, changing queues/settings,
+   pause, sign-out and closing a tab. Preparation leases and transient conversions
+   should release after use or expiry; active/manual library copies remain intact.
+   Verify transitions and autoplay fallback on mobile Safari/Android; browser,
+   encoder and network limits can still cause gaps.
+10. On a protected local/relay player, change the password using its current/new/
+    confirmation form. Old sessions and media grants must fail, new login must
+    work after restart, and private settings must contain only a hash. Disable
+    login through desktop/owner settings: no password control or enable option
+    should appear in the listener player, and its password API must reject changes.
+11. In relay administration, set an uploaded storage budget smaller than a test
+    collection and keep automatic replacement selected. Sync past that budget:
+    the oldest audio upload and its cover must disappear, new songs must arrive,
+    and catalog entries must remain searchable. Keep a track playing/prepared to
+    verify it is protected, then request an evicted song to fetch it again.
+    Lower the cap and check immediate trimming and delayed release of pinned
+    files. Confirm one-time sync finishes without cycling the same uploads
+    indefinitely. Check the GB display, free-disk reserve and separate converted
+    cache budget, then restart and verify all three SQLite files retain their data.
 
 ## Native window smoke test
 
@@ -366,7 +407,8 @@ display cannot be opened.
 
 ## Verification in this workspace
 
-The Python suite passed **138 tests**, including tagged FLAC discovery, actual
+The automated suite completed **258 tests: 257 passed, one intentional skip**,
+including rolling relay storage, interrupted-upgrade recovery, tagged FLAC discovery, actual
 GStreamer playback through a silent sink, profile migration from an active WAL
 library, and staged installation/upgrade/uninstall checks. All twelve light/dark
 accent stylesheets parsed successfully. The graphical smoke test cannot open the

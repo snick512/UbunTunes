@@ -26,6 +26,7 @@ from ubuntunes_player.relay_protocol import api_url, catalog_record, digest
 from ubuntunes_player.relay_store import RelayStore, StoreError
 from ubuntunes_player.relay_transport import RelayError, RelayTransport
 from ubuntunes_player.remote import _Access, _HTTPServer
+from ubuntunes_player.remote_preload import Preloader
 from ubuntunes_player.transcode import TranscodeCache
 from ubuntunes_player.web_export import ASSETS, export
 from support import Case
@@ -44,17 +45,23 @@ class RelayCase(Case):
         self.transcodes.configure(relay_options(self.config))
         self.addCleanup(self.transcodes.close)
         self.server = SimpleNamespace(database=self.store.database, access=access, providers=None, transcodes=self.transcodes,
+            usage_database=self.store.state_database, database_cache_kib=self.store.databases.CACHE_KIB,
             active=True, cancel=threading.Event(), server_port=8770, hostnames={"localhost"},
             allowed_origins={"https://player.example.test"}, public_authorities={"music.example.test"},
             settings=self.config, config_path=self.config_path, store=self.store)
+        self.server.settings_lock = threading.RLock()
+        self.server.preloader = Preloader(self.store.discard_preload)
+        self.addCleanup(self.server.preloader.close)
         self.server.counter = lambda key: _HTTPServer.counter(self.server, key)
         def refresh():
             self.server.access.update(relay_options(self.config, self.store.theme()), False)
         def configure():
             self.server.allowed_origins = set(self.config["allowed_origins"])
             self.transcodes.configure(relay_options(self.config))
+            self.transcodes.minimum_free = self.config["disk_reserve_mb"]*1024**2
             refresh()
         self.server.refresh_theme, self.server.configure = refresh, configure
+        self.server.password_writer = lambda expected, encoded: RelayHTTPServer._save_password(self.server, expected, encoded)
         self.options = normalize({"relay_enabled": True, "relay_url": "http://127.0.0.1:8770", "relay_upload_key": self.config["upload_key"],
                                   "relay_upload_kbps": 0, "relay_daily_mb": 0})
         self.messages = []
@@ -87,6 +94,8 @@ class RelayCase(Case):
         self.addCleanup(self.finish_publisher)
 
     def finish_publisher(self):
+        self.server.preloader.close()
+        self.server.preloader.executor.shutdown(wait=True, cancel_futures=True)
         self.publisher.close()
         self.publisher.executor.shutdown(wait=True)
         self.transcodes.close()
@@ -550,7 +559,7 @@ class RelayTests(RelayCase):
         jobs = self.store.heartbeat(self.publisher.source)["jobs"]
         self.assertEqual([item["id"] for item in jobs], [song.id])
 
-    def test_global_upload_slots_and_full_sync_quota_preserve_previous_copies(self):
+    def test_global_upload_slots_and_pause_policy_preserve_previous_copies(self):
         songs = [self.track("song"+str(index)) for index in range(8)]
         self.publisher.sync_catalog()
         self.config["upload_slots"] = 2
@@ -559,6 +568,7 @@ class RelayTests(RelayCase):
         self.assertEqual(len(first["jobs"]), 2)
         self.assertEqual(len(second["jobs"]), 0, "Repeated polls must not exceed global parallel slots")
         self.config["storage_mb"] = 1  # A small fixture quota exercises the same admission logic.
+        self.config["storage_policy"] = "pause"
         for song in songs[:5]:
             record = catalog_record(song)
             self.store.receive(song.id, "audio", record["revision"], io.BytesIO(Path(song.path).read_bytes()), song.size, bulk=True)

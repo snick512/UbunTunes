@@ -19,7 +19,7 @@ from .relay_protocol import RELAY_DEFAULTS, validate_relay
 
 
 DEFAULTS = {
-    "version": 1, "theme": "system", "accent": "green", "controls_position": "bottom",
+    "version": 1, "theme": "dark", "accent": "pink", "controls_position": "bottom",
     "hide_extra_controls": True, "watched_directories": [], "show_lyrics": True,
     "online_artwork": False, "online_lyrics": False,
     "musicbrainz_url": "https://musicbrainz.org/ws/2", "cover_art_url": "https://coverartarchive.org",

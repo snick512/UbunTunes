@@ -1,5 +1,6 @@
 """Optional, bounded HTTP music server. No GTK objects cross into request threads."""
 from contextlib import closing, contextmanager
+from copy import copy
 import errno
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,7 +23,8 @@ from .appearance import palette
 from .database import Database, Query
 from .library import Cancelled, is_audio
 from .lyrics import display_lyrics
-from .remote_auth import verify_password
+from .remote_auth import hash_password, verify_password
+from .remote_preload import Preloader
 from .transcode import TranscodeCache, TranscodeError
 
 
@@ -69,6 +71,7 @@ class _Access:
         self.sessions = {}
         self.attempts = {}
         self.media_sessions = {}
+        self.password_lock = threading.Lock()
 
     def update(self, options, system_light):
         with self.lock:
@@ -81,7 +84,29 @@ class _Access:
             self.record_usage = options["record_usage"]
             self.lyrics_options = {key: options[key] for key in ("show_lyrics", "online_lyrics", "lyrics_url", "contact")}
             self.theme = {**palette(options, system_light), "font_family": options["font_family"],
-                          "font_size": options["font_size"], "lyrics_enabled": options["show_lyrics"]}
+                          "font_size": options["font_size"], "lyrics_enabled": options["show_lyrics"],
+                          "preload_enabled": options["remote_preload_enabled"], "preload_tracks": options["remote_preload_tracks"]}
+
+    def change_password(self, token, current, password, address, save):
+        with self.password_lock:
+            with self.lock:
+                expected = self.credentials
+                if not expected[0] or save is None:
+                    raise _RequestError(404, "Password changes are unavailable.")
+                if self.sessions.get(token, 0) <= time.monotonic():
+                    raise _RequestError(401, "Please sign in to change your password.")
+            # Reuse the login verifier and its bounded rate limiter, then discard
+            # its temporary session. The original session must still be valid.
+            verified, status = self.login(expected[1], current, address)
+            if status != 200:
+                raise _RequestError(status if status == 429 else 400,
+                    "Too many attempts. Try again in a minute." if status == 429 else "Current password is incorrect.")
+            self.logout(verified)
+            encoded = hash_password(password)
+            with self.lock:
+                if self.credentials != expected or self.sessions.get(token, 0) <= time.monotonic():
+                    raise _RequestError(409, "Your login changed. Sign in again before changing the password.")
+            save(expected, encoded)
 
     def authorized(self, token):
         with self.lock:
@@ -155,7 +180,9 @@ class _HTTPServer(ThreadingHTTPServer):
                           socket.gethostname().lower()+".local"}
         self.allowed_origins = set()
         self.public_authorities = set()
+        self.password_writer = None
         super().__init__(address, handler or _Handler)
+        self.preloader = Preloader()
 
     def process_request(self, request, address):
         request.settimeout(15)
@@ -188,6 +215,7 @@ class _HTTPServer(ThreadingHTTPServer):
     def disconnect(self):
         self.active = False
         self.cancel.set()
+        self.preloader.close()
         with self.connections_lock:
             for connection in list(self.connections):
                 try:
@@ -195,11 +223,17 @@ class _HTTPServer(ThreadingHTTPServer):
                 except OSError:
                     pass
 
+    def server_close(self):
+        if hasattr(self, "preloader"):
+            self.preloader.close()
+        super().server_close()
+
     def counter(self, key):
         if not self.access.record_usage:
             return
         try:
-            with closing(sqlite3.connect(self.database, timeout=.5)) as db:
+            with closing(sqlite3.connect(getattr(self, "usage_database", self.database), timeout=.5)) as db:
+                db.execute("PRAGMA cache_size=-256")
                 with db:
                     db.execute("INSERT INTO usage VALUES(?,1) ON CONFLICT(key) DO UPDATE SET value=value+1", (key,))
         except sqlite3.Error:
@@ -358,11 +392,14 @@ class _Handler(BaseHTTPRequestHandler):
         track_id = int(raw_id)
         if not 1 <= track_id <= 2**63-1:
             raise ValueError("track id")
-        with Database(self.server.database, read_only=True) as db:
+        with self._library() as db:
             track = db.track(track_id)
         if track is None:
             raise _RequestError(404, "Track is no longer in the library.")
         return track
+
+    def _library(self):
+        return Database(self.server.database, read_only=True, cache_kib=getattr(self.server, "database_cache_kib", None))
 
     def _lyrics(self, track):
         with self.server.access.lock:
@@ -407,17 +444,18 @@ class _Handler(BaseHTTPRequestHandler):
         if self.route == "/api/session":
             with self.server.access.lock:
                 session = {"login_required": self.server.access.credentials[0],
-                           "authenticated": self.server.access.authorized(self.token)}
+                           "authenticated": self.server.access.authorized(self.token),
+                           "password_change": bool(self.server.access.credentials[0] and getattr(self.server, "password_writer", None))}
             if session["login_required"] and session["authenticated"]:
                 session["media_token"] = self.server.access.media_token(self.token)
             self._json(session)
             return
         self._require_login()
         if self.route == "/api/playlists":
-            with Database(self.server.database, read_only=True) as db:
+            with self._library() as db:
                 self._json({"playlists": db.playlists()})
         elif self.route == "/api/queue":
-            with Database(self.server.database, read_only=True) as db:
+            with self._library() as db:
                 ids = db.ids(self._query())
             self._json({"ids": ids})
         elif match := re.fullmatch(r"/api/(track|lyrics|stream-error)/([0-9]{1,19})", self.route):
@@ -433,7 +471,7 @@ class _Handler(BaseHTTPRequestHandler):
             limit, offset = self._integer("limit", 100, 200), self._integer("offset", 0, 10**9)
             if limit == 0:
                 raise ValueError("limit")
-            with Database(self.server.database, read_only=True) as db:
+            with self._library() as db:
                 tracks = [self._track_data(track) for track in db.tracks(query, limit=limit, offset=offset)]
                 self._json({"tracks": tracks, "total": db.count(query), "offset": offset})
         elif re.fullmatch(r"/(stream|art)/[0-9]{1,19}", self.route):
@@ -448,17 +486,34 @@ class _Handler(BaseHTTPRequestHandler):
         if (origin is not None and origin not in ("http://"+self.headers["Host"], "https://"+self.headers["Host"])
                 and origin not in getattr(self.server, "allowed_origins", set())):
             raise _RequestError(403, "Open the remote directly to continue.")
-        if self.route not in ("/api/login", "/api/logout"):
+        if self.route not in ("/api/login", "/api/logout", "/api/password", "/api/prefetch"):
             raise _RequestError(404, "Not found.")
+        if self.route in ("/api/password", "/api/prefetch"):
+            self._require_login()
         length = int(self.headers.get("Content-Length", "0"))
-        if self.headers.get("Transfer-Encoding") or not 1 <= length <= 8192:
+        maximum = 16384 if self.route == "/api/password" else 8192
+        if self.headers.get("Transfer-Encoding") or not 1 <= length <= maximum:
             raise _RequestError(413, "Invalid login request size.")
         if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
             raise _RequestError(415, "Send JSON to this endpoint.")
         data = json.loads(self.rfile.read(length))
         if not isinstance(data, dict):
             raise ValueError("JSON object required")
+        if self.route == "/api/prefetch":
+            self._prefetch(data)
+            return
+        if self.route == "/api/password":
+            current, new = data.get("current_password"), data.get("new_password")
+            if not isinstance(current, str) or len(current) > 1024:
+                raise ValueError("current password")
+            self.server.access.change_password(self.token, current, new, self.client_address[0], getattr(self.server, "password_writer", None))
+            if getattr(self.server, "preloader", None):
+                self.server.preloader.forget()
+            self._json({"ok": True, "reauthenticate": True}, headers={"Set-Cookie": f"{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"})
+            return
         if self.route == "/api/logout":
+            if getattr(self.server, "preloader", None):
+                self.server.preloader.forget(self.token)
             self.server.access.logout(self.token)
             self._json({"ok": True}, headers={"Set-Cookie": f"{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"})
             return
@@ -472,6 +527,58 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._json({"ok": True, "token": token, "media_token": self.server.access.media_token(token)},
                    headers={"Set-Cookie": f"{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_SECONDS}"})
+
+    def _prefetch(self, data):
+        client, items = data.get("client"), data.get("tracks", [])
+        if not isinstance(client, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{16,80}", client) or not isinstance(items, list):
+            raise ValueError("preload plan")
+        with self.server.access.lock:
+            theme = dict(self.server.access.theme)
+        if len(items) > theme["preload_tracks"]:
+            raise ValueError("too many upcoming tracks")
+        current = data.get("current")
+        if current is not None and (type(current) is not int or current < 1):
+            raise ValueError("current track")
+        entries = []
+        if theme["preload_enabled"]:
+            seen = set()
+            for item in items:
+                if not isinstance(item, dict) or type(item.get("id")) is not int or item.get("format") not in ("original", "mp3"):
+                    raise ValueError("upcoming track")
+                if item["id"] not in seen:
+                    entries.append((self._track(str(item["id"])), item["format"]))
+                    seen.add(item["id"])
+        owner = (self.token, client)
+        states = self.server.preloader.replace(owner, entries, current if theme["preload_enabled"] else None, self._prepare_audio)
+        self._json({"tracks": states})
+
+    def _prepare_audio(self, track, format, cancel, priority):
+        worker = copy(self)
+        original = self._require_login
+        def authorize():
+            if cancel.is_set() or not self.server.active:
+                raise Cancelled("Upcoming song preparation cancelled")
+            original()
+        worker._require_login = authorize
+        worker._preload_priority = priority
+        @contextmanager
+        def prepared():
+            try:
+                # Direct desktop playback can identify its conversion before opening.
+                if format == "mp3":
+                    try:
+                        descriptor, key = self.server.transcodes._source(track.path)
+                        os.close(descriptor)
+                        if not self.server.transcodes.contains(key):
+                            worker._preload_generated = key
+                    except TranscodeError:
+                        pass  # A relay may still be waiting for its desktop upload.
+                with worker._audio_open(track, format) as handle:
+                    yield handle
+            finally:
+                if getattr(worker, "_preload_generated", None):
+                    self.server.transcodes.discard(worker._preload_generated)
+        return prepared()
 
     @contextmanager
     def _open(self, path):
@@ -556,7 +663,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 class RemoteServer:
     """Own the listener from the application thread; changes never touch GTK here."""
-    def __init__(self, database, *, host="0.0.0.0", providers=None, cache=None):
+    def __init__(self, database, *, host="0.0.0.0", providers=None, cache=None, settings_path=None):
         self.database = Path(database)
         self.host = host
         self.providers = providers
@@ -566,6 +673,9 @@ class RemoteServer:
         self.thread = None
         self.access = _Access()
         self.error = ""
+        self.settings_path = settings_path
+        self.system_light = False
+        self.password_lock = threading.Lock()
 
     @property
     def running(self):
@@ -576,6 +686,7 @@ class RemoteServer:
         return local_urls(self.server.server_port) if self.server else []
 
     def configure(self, options, system_light=False):
+        self.system_light = system_light
         self.access.update(options, system_light)
         self.transcodes.configure(options)
         if not options["remote_enabled"]:
@@ -593,10 +704,21 @@ class RemoteServer:
             self.error = f"Could not start Remote on port {options['remote_port']}. {reason} Choose another port in Settings → Remote and Apply."
             return
         self.server = server
+        server.password_writer = self._save_password if self.settings_path is not None else None
         self._configure_origins(options)
         self.error = ""
         self.thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .1}, name="ubuntunes-remote", daemon=True)
         self.thread.start()
+
+    def _save_password(self, expected, encoded):
+        from .config import Settings
+        with self.password_lock:
+            settings = Settings(self.settings_path)
+            data = settings.data
+            if (data["remote_auth_enabled"], data["remote_username"], data["remote_password_hash"]) != expected:
+                raise _RequestError(409, "Login settings changed. Sign in again and retry.")
+            settings.save({**data, "remote_password_hash": encoded})
+            self.access.update(settings.data, self.system_light)
 
     def _configure_origins(self, options):
         self.server.allowed_origins = set(options.get("remote_allowed_origins", []))

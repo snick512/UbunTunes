@@ -1,6 +1,6 @@
 :root {
-  --bg: #111418; --panel: #15191e; --raised: #1e242c; --ink: #edf2f5;
-  --muted: #8e9aa8; --line: #29323c; --accent: #85edaf;
+  --bg: #000000; --panel: #15191e; --raised: #1e242c; --ink: #edf2f5;
+  --muted: #8e9aa8; --line: #29323c; --accent: #f69bce;
   --font: system-ui, sans-serif; --size: 10.5pt;
   color-scheme: dark; background: var(--bg); color: var(--ink);
   font: var(--size)/1.5 var(--font);
@@ -19,7 +19,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 button.primary { background: var(--accent); color: var(--bg); font-weight: 650; }
 .quiet { background: transparent; }
 .muted { color: var(--muted); }
-header { display: flex; align-items: center; gap: 1rem; padding: 1.4rem 3.5vw; border-bottom: 1px solid var(--line); }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem; padding: 1.4rem 3.5vw; border-bottom: 1px solid var(--line); }
 .wordmark { color: var(--accent); font-weight: 800; letter-spacing: .22em; text-decoration: none; }
 #logout { margin-left: auto; }
 #connection-open { margin-left: auto; }

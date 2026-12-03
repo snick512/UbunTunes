@@ -105,7 +105,7 @@ class Query:
 
 
 class Database:
-    def __init__(self, path, *, read_only=False):
+    def __init__(self, path, *, read_only=False, cache_kib=None):
         self.path = Path(path)
         self.connection = (sqlite3.connect(self.path.resolve().as_uri()+"?mode=ro", uri=True, timeout=5)
                            if read_only else sqlite3.connect(self.path, timeout=5))
@@ -117,6 +117,9 @@ class Database:
                 ("ubuntunes_normalized", 1, normalized), ("ubuntunes_disc", 2, disc_number)):
             self.connection.create_function(name, arguments, function, deterministic=True)
         try:
+            if cache_kib is not None:
+                self.connection.execute(f"PRAGMA cache_size=-{int(cache_kib)}")
+                self.connection.execute("PRAGMA temp_store=FILE")
             if self.connection.execute("PRAGMA user_version").fetchone()[0] > 1:
                 raise ValueError("This library was created by a newer version of UbunTunes.")
             self.connection.execute("PRAGMA foreign_keys=ON")

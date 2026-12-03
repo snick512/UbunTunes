@@ -10,6 +10,8 @@ globalThis.UbunTunesQueue = class {
     this.played = new Set([current]);
     this.history = [current];
     this.historyPosition = 0;
+    this.version = 0;
+    this.upcoming = [];
     this.setIds(ids);
   }
 
@@ -17,6 +19,32 @@ globalThis.UbunTunesQueue = class {
     this.ids = [...new Set(ids)];
     this.positions = new Map(this.ids.map((id, position) => [id, position]));
     this.bag = [];
+    this.version++;
+    this.upcoming = [];
+    this.planKey = this.key();
+  }
+
+  key() { return `${this.version}:${this.shuffle}:${this.repeat}`; }
+
+  checkPlan() {
+    if (this.planKey !== this.key()) this.upcoming = [];
+    this.planKey = this.key();
+  }
+
+  peek(count = 1) {
+    this.checkPlan();
+    const future = Object.assign(Object.create(Object.getPrototypeOf(this)), this, {
+      played: new Set(this.played), history: [...this.history], bag: [...this.bag], upcoming: [...this.upcoming],
+    });
+    const ids = [];
+    for (let index = 0; index < Math.min(5, Math.max(0, count)); index++) {
+      const target = future.target(1, true);
+      if (!target) break;
+      ids.push(target.id);
+      future.commit(target);
+    }
+    this.upcoming = ids;
+    return [...ids];
   }
 
   canNext() {
@@ -26,6 +54,8 @@ globalThis.UbunTunesQueue = class {
   }
 
   target(direction, automatic = false) {
+    this.checkPlan();
+    if (direction < 0 || (!automatic && this.repeat === "one")) this.upcoming = [];
     if (automatic && this.repeat === "one") return {id: this.current, historyPosition: this.historyPosition};
     const historyPosition = this.historyPosition + direction;
     if (historyPosition >= 0 && historyPosition < this.history.length) {
@@ -33,6 +63,8 @@ globalThis.UbunTunesQueue = class {
     }
     if (this.shuffle) {
       if (direction < 0) return null;
+      const planned = this.upcoming[0];
+      if (this.positions.has(planned) && !this.played.has(planned)) return {id: planned};
       // A complete round excludes every song already played, even after toggles.
       while (this.bag.length) {
         const id = this.bag.pop();
@@ -46,6 +78,7 @@ globalThis.UbunTunesQueue = class {
         pending = [...this.ids];
         restart = true;
       }
+      if (restart && this.positions.has(planned) && (this.ids.length === 1 || planned !== this.current)) return {id: planned};
       for (let index = pending.length - 1; index > 0; index--) {
         const swap = Math.floor(this.random() * (index + 1));
         [pending[index], pending[swap]] = [pending[swap], pending[index]];
@@ -67,6 +100,9 @@ globalThis.UbunTunesQueue = class {
   }
 
   commit(target) {
+    this.checkPlan();
+    if (target.id === this.upcoming[0] && (target.historyPosition === undefined || target.historyPosition >= this.historyPosition)) this.upcoming.shift();
+    else this.upcoming = [];
     this.current = target.id;
     this.played.add(target.id);
     if (target.historyPosition !== undefined) {
@@ -77,5 +113,7 @@ globalThis.UbunTunesQueue = class {
       if (this.history.length > 1000) this.history.splice(0, this.history.length - 1000);
       this.historyPosition = this.history.length - 1;
     }
+    this.version++;
+    this.planKey = this.key();
   }
 };

@@ -137,7 +137,7 @@ it retains music, playlists, favorites, and statistics.
 - **More playback controls** opens an opaque hover popup. Click to pin it;
   Escape or an outside click dismisses it. Keep extras inline through Settings.
   Hover tooltips are disabled throughout; buttons retain accessible names.
-- System light/dark appearance with a dark fallback, explicit Light/Dark themes,
+- Black background and pink accents by default, with Light/Dark/System themes
   and green, purple, blue, pink, red, or orange accents.
 - Custom background, surface, text, secondary text and accent colors, plus a font
   family chooser and adjustable font size in Settings → Appearance.
@@ -281,9 +281,19 @@ Optionally **convert non-MP3 tracks to 192 kbps MP3 before upload** on the deskt
 to save remote storage and bandwidth. Original files stay untouched; temporary
 upload copies are deleted after success, failure or cancellation. Existing MP3s
 are sent unchanged. This needs FFmpeg on the desktop and an updated relay.
+The relay administration page accepts an uploaded-song storage limit in GB and
+automatically replaces the oldest idle tracks to fit newer uploads. Playing and
+prepared audio stays protected, and catalog entries remain searchable after
+eviction. Catalog, transfer state and import staging use separate SQLite files
+with bounded cleanup queries.
 **Open remote web player** opens the server's
 own player with matching colors, playlists, shuffle/repeat, lyrics and phone
-media controls. See [RELAY.md](RELAY.md) for setup and scheduling. The direct
+media controls. **Seamless web playback** prepares 1–5 upcoming songs (default 2),
+reserving the actual Real Shuffle order and buffering the next song ahead of
+its transition. Temporary conversion copies and unused preload buffers are
+released afterward. Protected web players offer **Change password**; the option
+stays hidden when login is disabled. See [RELAY.md](RELAY.md) for setup, scheduling
+and browser/network limitations. The direct
 local-server option below remains independently available.
 
 Open **Settings → Remote**, enable **Remote web player**, choose a port
@@ -541,7 +551,8 @@ is required to run UbunTunes.
 | `mpris.py` | Desktop media control over D-Bus |
 | `remote.py`, `remote_auth.py`, `remote_web/` | Optional HTTP music streaming, session login, and minimal browser player |
 | `transcode.py` | On-demand FFmpeg MP3 copies, shared jobs, cancellation, and size/age cache cleanup |
-| `relay.py`, `relay_store.py` | Headless relay API, owner dashboard, replicated catalog and bounded uploads |
+| `relay.py`, `relay_store.py` | Headless relay API, owner dashboard, replicated catalog and oldest-first rolling uploads |
+| `relay_database.py` | Separate catalog, transfer/usage state and import-staging SQLite files, with legacy migration |
 | `relay_client.py`, `relay_transport.py`, `relay_protocol.py` | Outbound desktop sync, transfer budgets, HTTPS and catalog validation |
 | `relay_sync.py` | Durable selected-song outbox, scheduled passes and local-time sync windows |
 | `web_export.py` | Optional independently hostable static player |

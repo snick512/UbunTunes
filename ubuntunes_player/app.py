@@ -65,7 +65,7 @@ class Application(Gtk.Application):
             self.monitor = Gio.File.new_for_path(str(self.paths.settings.parent)).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, None)
             self.monitor.connect("changed", self._config_changed)
             from .remote import RemoteServer
-            self.remote = RemoteServer(self.paths.database, providers=self.providers, cache=self.paths.cache)
+            self.remote = RemoteServer(self.paths.database, providers=self.providers, cache=self.paths.cache, settings_path=self.paths.settings)
             from .relay_client import RelayClient
             self.relay = RelayClient(self.paths, self.providers)
             self.apply_remote()

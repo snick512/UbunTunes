@@ -22,7 +22,7 @@ def palette(options, system_light=False):
     light = options["theme"] == "light" or (options["theme"] == "system" and system_light)
     bg, panel, raised, ink, muted, line = (
         ("#f7f8fa", "#f0f2f5", "#ffffff", "#202832", "#687482", "#e2e7ed") if light else
-        ("#111418", "#15191e", "#1e242c", "#edf2f5", "#8e9aa8", "#29323c"))
+        ("#000000", "#15191e", "#1e242c", "#edf2f5", "#8e9aa8", "#29323c"))
     if options.get("background_color"):
         bg = options["background_color"]
         r, g, b = channels(bg)

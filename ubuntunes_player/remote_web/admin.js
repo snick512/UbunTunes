@@ -17,14 +17,16 @@ async function admin(path, data) {
 async function refresh() {
   const result = await admin("/admin-api/status");
   for (const [key, value] of Object.entries(result.settings)) {
-    const field = form.elements.namedItem(key);
+    const field = form.elements.namedItem(key === "storage_mb" ? "storage_gb" : key);
     if (!field) continue;
     if (field.type === "checkbox") field.checked = value;
+    else if (key === "storage_mb") field.value = value*1048576/1e9;
     else field.value = Array.isArray(value) ? value.join("\n") : value;
   }
   const library = result.library;
   document.getElementById("admin-stats").textContent = `${library.tracks.toLocaleString()} catalog songs · ${library.uploaded.toLocaleString()} uploaded · `+
-    `${(library.bytes/1048576).toFixed(1)} MiB media · ${(result.transcoded.bytes/1048576).toFixed(1)} MiB converted · ${library.pending} requests · `+
+    `${(library.bytes/1e9).toFixed(2)} / ${(library.limit_bytes/1e9).toFixed(2)} GB uploaded · ${(result.transcoded.bytes/1048576).toFixed(1)} MiB converted · `+
+    `${library.evicted_tracks} songs removed · ${(library.free_bytes/1e9).toFixed(2)} GB disk free · ${library.pending} requests · `+
     `${library.usage?.remote_visits || 0} visits · ${library.usage?.remote_streams || 0} streams`;
   document.getElementById("admin-panel").hidden = false;
 }
@@ -53,6 +55,8 @@ form.addEventListener("submit", async (event) => {
     data[field.name] = field.type === "number" ? Number(field.value) : field.type === "checkbox" ? field.checked : field.value;
   }
   data.allowed_origins = data.allowed_origins.split(/\r?\n/).map((value) => value.trim()).filter(Boolean);
+  data.storage_mb = Math.floor(data.storage_gb*1e9/1048576);
+  delete data.storage_gb;
   try {
     await admin("/admin-api/settings", data);
     form.elements.namedItem("new_password").value = "";

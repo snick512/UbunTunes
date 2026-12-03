@@ -20,6 +20,7 @@ from ubuntunes_player.providers import Providers, cache_key
 from ubuntunes_player.remote import RemoteServer, _Handler, _HTTPServer
 from ubuntunes_player.remote_auth import hash_password, verify_password
 from support import Case
+from ubuntunes_player.remote_preload import Preloader
 
 
 PASSWORD = "  music 密碼 !  "
@@ -62,6 +63,7 @@ class MemoryListener:
         self.cancel = threading.Event()
         self.hostnames = {"localhost"}
         self.stopped = threading.Event()
+        self.preloader = Preloader()
 
     def serve_forever(self, **_):
         self.stopped.wait()
@@ -69,12 +71,14 @@ class MemoryListener:
     def disconnect(self):
         self.active = False
         self.cancel.set()
+        self.preloader.close()
 
     def shutdown(self):
         self.stopped.set()
 
     def server_close(self):
-        pass
+        self.preloader.close()
+        self.preloader.executor.shutdown(wait=True, cancel_futures=True)
 
 
 class RemoteSettingsTests(Case):
@@ -208,9 +212,26 @@ class RemoteRequestTests(Case):
         self.assertEqual(theme["accent"], "#aabbcc")
         self.assertEqual(theme["font_size"], 15)
         self.assertTrue(theme["light"])
-        self.assertEqual(set(theme), set(palette(self.options)) | {"font_family", "font_size", "lyrics_enabled", "transcode_mode", "transcode_available"})
+        self.assertEqual(set(theme), set(palette(self.options)) | {"font_family", "font_size", "lyrics_enabled", "transcode_mode", "transcode_available", "preload_enabled", "preload_tracks"})
         self.assertNotIn(PASSWORD_HASH, json.dumps(theme))
-        self.assertEqual(self.get_json("/api/session"), {"login_required": True, "authenticated": False})
+        self.assertEqual(self.get_json("/api/session"), {"login_required": True, "authenticated": False, "password_change": False})
+
+    def test_web_password_change_persists_native_settings_and_revokes_sessions(self):
+        self.protect()
+        self.settings.save(self.options)
+        self.remote.settings_path = self.paths.settings
+        self.remote.server.password_writer = self.remote._save_password
+        cookie = self.login()
+        other = self.login()
+        status, _, _ = self.request("/api/password", method="POST", cookie=cookie,
+            data={"current_password": PASSWORD, "new_password": "new native password"})
+        self.assertEqual(status, 200)
+        saved = Settings(self.paths.settings).data
+        self.assertTrue(verify_password("new native password", saved["remote_password_hash"]))
+        self.assertEqual(self.request("/api/tracks", cookie=other)[0], 401)
+        self.assertEqual(self.request("/api/tracks", cookie=cookie)[0], 401)
+        self.assertNotIn("new native password", self.paths.settings.read_text())
+        self.assertEqual(self.get_json("/api/session"), {"login_required": True, "authenticated": False, "password_change": True})
 
     def test_search_flags_playlist_order_and_exact_album_editions_without_paths(self):
         first = self.track("Straße <&>", artist="Björk", album="Album")
@@ -358,7 +379,7 @@ class RemoteRequestTests(Case):
         cookie = self.login()
         self.assertEqual(self.request(f"/stream/{song.id}", cookie=cookie)[0], 200)
         self.assertTrue(self.get_json("/api/session", cookie=cookie)["authenticated"])
-        self.options["accent"] = "pink"
+        self.options["accent"] = "blue"
         self.remote.configure(self.options)
         self.assertEqual(self.request("/api/tracks", cookie=cookie)[0], 200, "Appearance changes must preserve sessions")
         self.assertEqual(self.request("/api/logout", method="POST", data={}, cookie=cookie)[0], 200)

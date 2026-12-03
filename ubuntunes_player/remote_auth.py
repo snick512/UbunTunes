@@ -11,6 +11,7 @@ REMOTE_DEFAULTS = {
     "remote_auth_enabled": False, "remote_username": "", "remote_password_hash": "",
     "remote_transcode_mode": "auto", "remote_transcode_cache_mb": 1024,
     "remote_transcode_cache_days": 30,
+    "remote_preload_enabled": True, "remote_preload_tracks": 2,
 }
 HASH_PATTERN = re.compile(r"pbkdf2_sha256\$600000\$[0-9a-f]{32}\$[0-9a-f]{64}")
 
@@ -39,9 +40,11 @@ def validate_remote(options):
         raise ValueError("Transcoded cache size must be an integer between 64 and 102400 MiB.")
     if type(options["remote_transcode_cache_days"]) is not int or not 0 <= options["remote_transcode_cache_days"] <= 3650:
         raise ValueError("Transcoded cache age must be between 0 and 3650 days (0 disables age cleanup).")
-    for key in ("remote_enabled", "remote_auth_enabled"):
+    for key in ("remote_enabled", "remote_auth_enabled", "remote_preload_enabled"):
         if type(options[key]) is not bool:
             raise ValueError(f"{key} must be true or false.")
+    if type(options["remote_preload_tracks"]) is not int or not 1 <= options["remote_preload_tracks"] <= 5:
+        raise ValueError("Prepare between 1 and 5 upcoming remote tracks.")
     if type(options["remote_port"]) is not int or not 1024 <= options["remote_port"] <= 65535:
         raise ValueError("Remote port must be an integer between 1024 and 65535.")
     username = options["remote_username"]

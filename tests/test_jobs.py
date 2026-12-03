@@ -24,7 +24,7 @@ class JobTests(Case):
         self.assertEqual(dialog.fingerprint, self.settings.fingerprint)
         # A genuinely external edit still invalidates the old draft.
         other = __import__("ubuntunes_player.config", fromlist=["Settings"]).Settings(self.paths.settings)
-        other.data["accent"] = "pink"
+        other.data["accent"] = "blue"
         other.save()
         self.settings.reload()
         previous_draft = dialog.fingerprint
@@ -110,7 +110,7 @@ class JobTests(Case):
         options = dict(self.settings.data)
         self.jobs.online(Provider(), SimpleNamespace(id=1), options, lambda r, e: received.append(r))
         self.assertTrue(entered.wait(1))
-        options["accent"] = "pink"
+        options["accent"] = "blue"
         self.jobs.online(Provider(), SimpleNamespace(id=2), options, lambda r, e: received.append(r))
         self.pump_until(lambda: bool(received))
         release.set()
@@ -118,8 +118,8 @@ class JobTests(Case):
         while not self.callbacks.empty():
             self.callbacks.get()()
         self.assertEqual([r.track_id for r in received], [2])
-        self.assertIn("green", observed)
         self.assertIn("pink", observed)
+        self.assertIn("blue", observed)
 
     def test_shutdown_suppresses_pending_widget_callbacks(self):
         waiting = threading.Event()
@@ -157,10 +157,10 @@ class JobTests(Case):
         self.assertEqual(opened, [str(file.parent)])
         self.assertEqual(self.db.count(), 0)
         external = __import__("ubuntunes_player.config", fromlist=["Settings"]).Settings(saved.path)
-        external.data["accent"] = "pink"
+        external.data["accent"] = "blue"
         external.save()
         Application.reload_settings(fake)
-        self.assertEqual(saved.data["accent"], "pink")
+        self.assertEqual(saved.data["accent"], "blue")
         self.assertEqual(self.db.count(), 0)
         self.assertFalse(self.jobs.scanning)
         self.assertEqual(refreshed, ["settings", "settings"])

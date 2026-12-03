@@ -77,5 +77,33 @@ assert(!queue.canNext() && step(queue) === null, "Empty collections must not loo
 queue = new Queue([2, 3], 1);
 assert(step(queue) === 2, "A stale current identity must not prevent playing the remaining queue");
 
+queue = new Queue(ids, 1, {shuffle: true, repeat: "all"});
+for (let cycle = 0; cycle < 3; cycle++) {
+  const seen = new Set([queue.current]);
+  for (let index = 1; index < ids.length; index++) {
+    const current = queue.current, history = JSON.stringify(queue.history), played = [...queue.played].join();
+    const plan = queue.peek(5);
+    assert(queue.current === current && JSON.stringify(queue.history) === history && [...queue.played].join() === played,
+      "Looking ahead must not record unplayed songs or change playback history");
+    assert(queue.peek(5).join() === plan.join(), "Repeated preparation must preserve the reserved upcoming order");
+    const actual = step(queue, 1, true);
+    assert(actual === plan[0], "Actual Shuffle Next must play the song uploaded by look-ahead");
+    assert(actual !== current, "Prepared rounds must avoid immediate repeats");
+    assert(!seen.has(actual), "Look-ahead must not repeat within a round");
+    seen.add(actual);
+  }
+  assert(seen.size === ids.length, "Look-ahead must retain full-round no-repeat behavior");
+  const before = queue.current, boundary = queue.peek(5)[0];
+  assert(step(queue, 1, true) === boundary && queue.current !== before, "Prepared round boundaries must remain stable");
+}
+queue = new Queue([1, 2, 3], 1);
+assert(queue.peek(2).join() === "2,3" && step(queue) === 2, "Sequential playback must also prepare its actual next songs");
+queue.peek(2);
+assert(step(queue, -1) === 1 && queue.peek(2)[0] === 2, "Previous/forward navigation must invalidate stale preparation");
+queue.repeat = "one";
+assert(queue.peek(2).join() === "1,1" && step(queue) === 2, "Repeat One preloading must not hijack manual Next");
+queue.setIds([2, 4]);
+assert(!queue.peek(2).includes(3), "Removed queue songs must not remain in the upload plan");
+
 if (typeof print === "function") print("Remote playback checks passed");
 else console.log("Remote playback checks passed");

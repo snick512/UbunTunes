@@ -30,7 +30,7 @@ class TranscodeSizeError(TranscodeError):
     """The converted copy exceeded its configured size limit."""
 
 
-def encode_mp3(descriptor, destination, cancel, executable, *, timeout=600, maximum=2*1024**3):
+def encode_mp3(descriptor, destination, cancel, executable, *, timeout=600, maximum=2*1024**3, minimum_free=8*1024**2):
     """Encode a 192 kbit/s copy, consuming the source descriptor on every exit."""
     destination = Path(destination)
     name = None
@@ -38,7 +38,7 @@ def encode_mp3(descriptor, destination, cancel, executable, *, timeout=600, maxi
     try:
         if cancel.is_set():
             raise Cancelled("Audio conversion cancelled")
-        if shutil.disk_usage(destination.parent).free < 16*1024**2:
+        if shutil.disk_usage(destination.parent).free < max(16*1024**2, minimum_free):
             raise TranscodeError("Not enough free disk space for audio conversion. Clear the transcoded cache or free some space.")
         output, name = tempfile.mkstemp(prefix="."+destination.stem+".", suffix=".part", dir=destination.parent)
         os.close(output)
@@ -57,12 +57,14 @@ def encode_mp3(descriptor, destination, cancel, executable, *, timeout=600, maxi
                 raise TranscodeError("Audio conversion took too long. Try a shorter track or the original audio mode.")
             if os.stat(name).st_size > maximum:
                 raise TranscodeSizeError("The converted MP3 exceeds the configured file size limit.")
-            if shutil.disk_usage(destination.parent).free < 8*1024**2:
+            if shutil.disk_usage(destination.parent).free < minimum_free:
                 raise TranscodeError("Audio conversion stopped because its output exceeded the available storage limit.")
         if cancel.is_set():
             raise Cancelled("Audio conversion cancelled")
         if os.stat(name).st_size > maximum:
             raise TranscodeSizeError("The converted MP3 exceeds the configured file size limit.")
+        if shutil.disk_usage(destination.parent).free < minimum_free:
+            raise TranscodeError("Audio conversion stopped to preserve the configured free disk space.")
         if process.returncode or os.stat(name).st_size == 0:
             raise TranscodeError("FFmpeg could not convert this track. Check that this FFmpeg build supports its codec and the libmp3lame encoder.")
         os.replace(name, destination)
@@ -119,6 +121,7 @@ class TranscodeCache:
         self.errors = {}
         self.mode = "auto"
         self.limit = 1024**3
+        self.minimum_free = 8*1024**2
         self.days = 30
         self.ffmpeg = shutil.which("ffmpeg")
         self.closed = False
@@ -233,6 +236,16 @@ class TranscodeCache:
             self.errors.clear()
             return removed
 
+    def discard(self, key):
+        """Release a transient prepared copy without disturbing other cached music."""
+        if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{64}", key):
+            return
+        with self.lock:
+            if self.pins.get(key) or key in self.jobs:
+                self.remove_when_idle.add(key)
+            else:
+                (self.directory / (key+".mp3")).unlink(missing_ok=True)
+
     def _complete(self, key, job):
         with self.lock:
             if self.jobs.get(key) is job:
@@ -328,7 +341,7 @@ class TranscodeCache:
 
     def _encode(self, descriptor, key, cancel, executable):
         encode_mp3(descriptor, self.directory / (key+".mp3"), cancel, executable,
-                   timeout=self.TIMEOUT, maximum=self.MAX_OUTPUT)
+                   timeout=self.TIMEOUT, maximum=self.MAX_OUTPUT, minimum_free=self.minimum_free)
 
     def error_for(self, track):
         descriptor, key = self._source(track.path)

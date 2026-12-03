@@ -1,7 +1,7 @@
 {
   "version": 1,
-  "theme": "system",
-  "accent": "green",
+  "theme": "dark",
+  "accent": "pink",
   "controls_position": "bottom",
   "hide_extra_controls": true,
   "watched_directories": [
@@ -102,5 +102,7 @@
   "relay_sync_interval_minutes": 0,
   "relay_sync_liked": false,
   "relay_sync_starred": false,
-  "relay_upload_mp3": false
+  "relay_upload_mp3": false,
+  "remote_preload_enabled": true,
+  "remote_preload_tracks": 2
 }

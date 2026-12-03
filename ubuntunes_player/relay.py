@@ -28,11 +28,12 @@ from .transcode import TranscodeCache
 LOG = logging.getLogger(__name__)
 SERVER_DEFAULTS = {"version": 1, "bind": "127.0.0.1", "port": 8770, "public_url": "",
     "data_dir": "", "upload_key": "", "admin_key": "", "username": "listener", "password_hash": "",
-    "login_required": True, "allowed_origins": [], "storage_mb": 10240, "source_expiry_days": 0,
+    "login_required": True, "allowed_origins": [], "storage_mb": 10240, "storage_policy": "cycle",
+    "disk_reserve_mb": 256, "source_expiry_days": 0,
     "max_upload_mb": 128, "upload_slots": 2, "max_tracks": 250000, "catalog_mb": 128,
     "wait_seconds": 180, "transcode_cache_mb": 1024, "transcode_cache_days": 30, "transcode_mode": "mp3",
     "record_usage": True}
-EDITABLE = ("storage_mb", "source_expiry_days", "max_upload_mb", "upload_slots", "transcode_cache_mb",
+EDITABLE = ("storage_mb", "storage_policy", "disk_reserve_mb", "source_expiry_days", "max_upload_mb", "upload_slots", "transcode_cache_mb",
             "transcode_cache_days", "transcode_mode", "allowed_origins", "username", "login_required",
             "max_tracks", "catalog_mb", "wait_seconds", "record_usage")
 
@@ -54,7 +55,9 @@ def server_settings(data):
             raise ValueError("Generate separate upload/admin keys of at least 32 characters.")
     if hmac.compare_digest(result["upload_key"], result["admin_key"]):
         raise ValueError("Use different upload and admin keys.")
-    for key, lower, upper in (("port", 1024, 65535), ("storage_mb", 64, 1048576), ("source_expiry_days", 0, 3650),
+    if result["storage_policy"] not in ("cycle", "pause"):
+        raise ValueError("storage_policy must be cycle or pause.")
+    for key, lower, upper in (("port", 1024, 65535), ("storage_mb", 64, 1048576), ("disk_reserve_mb", 8, 1048576), ("source_expiry_days", 0, 3650),
                              ("max_upload_mb", 1, 2048), ("upload_slots", 1, 3), ("max_tracks", 1, 1000000),
                              ("catalog_mb", 1, 1024), ("wait_seconds", 1, 600)):
         if type(result[key]) is not int or not lower <= result[key] <= upper:
@@ -173,7 +176,8 @@ class RelayHandler(_Handler):
                         raise _RequestError(400, "Invalid theme settings.")
                     # Only public appearance/lyrics preferences may travel from the desktop.
                     allowed = ("theme", "accent", "font_size", "font_family", "background_color", "surface_color",
-                               "text_color", "muted_text_color", "accent_color", "show_lyrics", "online_lyrics")
+                               "text_color", "muted_text_color", "accent_color", "show_lyrics", "online_lyrics",
+                               "remote_preload_enabled", "remote_preload_tracks")
                     clean = {key: value for key, value in theme.items() if key in allowed}
                     relay_options(self.server.settings, clean)
                     result = self.server.store.commit(data.get("source"), data.get("snapshot"), data.get("playlists", []), clean)
@@ -192,10 +196,13 @@ class RelayHandler(_Handler):
                 changed = {key: value for key, value in data.items() if key in EDITABLE}
                 if data.get("new_password"):
                     changed["password_hash"] = hash_password(data["new_password"])
-                settings = server_settings({**self.server.settings, **changed})
-                atomic_write(self.server.config_path, (json.dumps(settings, indent=2)+"\n").encode())
-                self.server.settings.update(settings)
-                self.server.configure()
+                with self.server.settings_lock:
+                    settings = server_settings({**self.server.settings, **changed})
+                    atomic_write(self.server.config_path, (json.dumps(settings, indent=2)+"\n").encode())
+                    self.server.settings.update(settings)
+                    self.server.configure()
+                    if any(key in changed for key in ("storage_mb", "storage_policy", "disk_reserve_mb", "source_expiry_days")):
+                        self.server.store.prune()
             elif self.route == "/admin-api/clear-uploaded":
                 self.server.store.prune(clear=True)
             elif self.route == "/admin-api/clear-transcoded":
@@ -244,10 +251,16 @@ class RelayHandler(_Handler):
             with self.server.transcodes.lease_existing(key, self._require_login) as handle:
                 yield handle
             return
-        with self.server.store.lease(track.id, "audio", self.server.cancel, self._require_login) as path:
+        with self.server.store.lease(track.id, "audio", self.server.cancel, self._require_login,
+                                     priority=getattr(self, "_preload_priority", 0)) as path:
             track = replace(track, path=str(path))
             already_mp3 = path.suffix.lower() == ".mp3"
             self._stream_mime = "audio/mpeg" if already_mp3 or profile == "mp3" else MIME.get(path.suffix[1:], "application/octet-stream")
+            if profile == "mp3" and not already_mp3 and hasattr(self, "_preload_priority"):
+                descriptor, candidate = self.server.transcodes._source(track.path)
+                os.close(descriptor)
+                if not self.server.transcodes.contains(candidate):
+                    self._preload_generated = candidate
             opening = self._open(path) if already_mp3 else super()._audio_open(track, profile)
             with opening as handle:
                 if profile == "mp3" and not already_mp3:
@@ -263,21 +276,41 @@ class RelayHandler(_Handler):
 class RelayHTTPServer(_HTTPServer):
     def __init__(self, settings, config_path):
         self.settings = settings
+        self.settings_lock = threading.RLock()
         self.config_path = Path(config_path)
-        self.store = RelayStore(settings["data_dir"], settings)
-        self.process_lock = (self.store.directory / ".relay.lock").open("a+b")
+        directory = Path(settings["data_dir"])
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.process_lock = (directory / ".relay.lock").open("a+b")
         try:
             fcntl.flock(self.process_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             self.process_lock.close()
             raise ValueError("Another relay process is already using this data directory.") from None
+        self.store = RelayStore(directory, settings)
+        self.database_cache_kib = self.store.databases.CACHE_KIB
+        self.usage_database = self.store.state_database
         self.store.prune()
         transcodes = TranscodeCache(self.store.directory / "cache/transcoded")
         access = _Access()
         access.update(relay_options(settings, self.store.theme()), False)
         transcodes.configure(relay_options(settings))
         super().__init__((settings["bind"], settings["port"]), self.store.database, access, None, transcodes, RelayHandler)
+        self.preloader.discard = self.store.discard_preload
+        self.password_writer = self._save_password
         self.configure()
+
+    def _save_password(self, expected, encoded):
+        with self.settings_lock:
+            current = self.settings
+            if (current["login_required"], current["username"], current["password_hash"]) != expected:
+                raise _RequestError(409, "Login settings changed. Sign in again and retry.")
+            disk = server_settings(json.loads(self.config_path.read_text()))
+            if disk != current:
+                raise _RequestError(409, "Server settings changed on disk. Reload them before changing the password.")
+            settings = server_settings({**current, "password_hash": encoded})
+            atomic_write(self.config_path, (json.dumps(settings, indent=2)+"\n").encode())
+            current.update(settings)
+            self.configure()
 
     def server_close(self):
         super().server_close()
@@ -291,6 +324,7 @@ class RelayHTTPServer(_HTTPServer):
         self.allowed_origins = set(self.settings["allowed_origins"])
         self.public_authorities = {urlsplit(self.settings["public_url"]).netloc.lower()}
         self.transcodes.configure(relay_options(self.settings))
+        self.transcodes.minimum_free = self.settings["disk_reserve_mb"]*1024**2
         self.refresh_theme()
 
 

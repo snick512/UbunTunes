@@ -8,6 +8,15 @@ from ubuntunes_player.theme import css
 
 
 class AppearanceTests(unittest.TestCase):
+    def test_default_is_black_and_pink_with_a_working_light_mode(self):
+        defaults = normalize({})
+        self.assertEqual((defaults["theme"], defaults["accent"]), ("dark", "pink"))
+        self.assertEqual(palette(defaults)["bg"], "#000000")
+        self.assertEqual(palette(defaults)["accent"], "#f69bce")
+        self.assertFalse(palette(defaults, system_light=True)["light"])
+        self.assertTrue(palette(normalize({"theme": "light"}))["light"])
+        self.assertEqual(normalize({"theme": "system", "accent": "green"})["accent"], "green")
+
     def test_custom_colors_override_theme_and_surfaces_follow_background_and_text(self):
         options = normalize({"theme": "dark", "background_color": "#231734", "surface_color": "#30203f",
             "text_color": "#f6dfff", "muted_text_color": "#be99ce", "accent_color": "#ee79bf"})

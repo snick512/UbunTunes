@@ -127,7 +127,8 @@ class Publisher:
         colors = palette(self.options, self.system_light)
         return {**{key: self.options[key] for key in APPEARANCE_DEFAULTS}, "accent": self.options["accent"],
                 "theme": "light" if colors["light"] else "dark", "show_lyrics": self.options["show_lyrics"],
-                "online_lyrics": self.options["online_lyrics"]}
+                "online_lyrics": self.options["online_lyrics"],
+                "remote_preload_enabled": self.options["remote_preload_enabled"], "remote_preload_tracks": self.options["remote_preload_tracks"]}
 
     def sync_catalog(self):
         with Database(self.paths.database, read_only=True) as db:
@@ -239,7 +240,7 @@ class Publisher:
             message = str(error) if isinstance(error, (RelayError, TranscodeError)) else "The desktop could not read or upload this file. Reconnect its drive and check the relay connection."
             self.status(message)
             self.last_error = message
-            retry = 3600 if getattr(error, "status", 0) in (413, 429, 507) or isinstance(error, TranscodeSizeError) else 30
+            retry = 3600 if getattr(error, "status", 0) in (413, 429) or isinstance(error, TranscodeSizeError) else 30
             try:
                 self.transport.json("/uplink/result", {"id": job["id"], "kind": job["kind"], "revision": job["revision"],
                                                        "error": message, "retry": retry})
@@ -269,7 +270,7 @@ class Publisher:
         self.caps = response
         if response.get("catalog_digest") != self.digest:
             self.force_catalog = True
-        if self.full_once and response.get("tracks") == response.get("uploaded"):
+        if self.full_once and response.get("tracks") == response.get("synced", response.get("uploaded")):
             self.full_once = False
         with self.lock:
             background_started = False
@@ -328,7 +329,7 @@ class RelayClient:
 
     def configure(self, options, system_light=False):
         signature = digest(({key: options[key] for key in RELAY_DEFAULTS if key.startswith("relay_")},
-                            {key: options[key] for key in (*APPEARANCE_DEFAULTS, "theme", "accent", "show_lyrics", "online_lyrics", "lyrics_url", "contact")}, system_light))
+                            {key: options[key] for key in (*APPEARANCE_DEFAULTS, "theme", "accent", "show_lyrics", "online_lyrics", "lyrics_url", "contact", "remote_preload_enabled", "remote_preload_tracks")}, system_light))
         if signature == self.signature:
             return
         schedule_changed = bool(self.publisher and self.publisher.options["relay_url"] == options["relay_url"] and

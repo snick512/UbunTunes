@@ -1,7 +1,9 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const audio = $("audio");
+let audio = $("audio");
+let standby = $("audio-next");
+let standbySong = null;
 const connection = globalThis.UbunTunesConnection ? new globalThis.UbunTunesConnection() : null;
 const resource = (path) => connection ? connection.resource(path) : path;
 let authenticated = false;
@@ -27,6 +29,65 @@ let catalogRevision = null;
 let relayRetryTimer = 0;
 let lyricsPending = false;
 let lyricsLoading = false;
+let preloadEnabled = false;
+let preloadCount = 2;
+let preloadVersion = 0;
+let preloadBusy = false;
+let preloadSignature = "";
+let preloadSent = 0;
+const preloadClient = Array.from({length: 32}, () => Math.floor(Math.random()*16).toString(16)).join("");
+
+function discardStandby() {
+  standbySong = null;
+  standby.pause();
+  standby.removeAttribute("src");
+  standby.load();
+}
+
+function clearUpcoming() {
+  preloadVersion++;
+  discardStandby();
+  if (preloadSignature && authenticated) api("/api/prefetch", {client: preloadClient, tracks: []}).catch(() => {});
+  preloadSignature = "";
+}
+
+async function prepareUpcoming(force = false) {
+  if (!preloadEnabled || !authenticated || !queue?.ready || !current || audio.paused || audio.ended) {
+    if (mediaAttempt?.starting) return;
+    if (preloadSignature || standbySong) clearUpcoming();
+    return;
+  }
+  if (preloadBusy) return;
+  const playingQueue = queue, serial = playSerial, version = preloadVersion;
+  const ids = [...new Set(queue.model.peek(preloadCount))].filter((id) => id !== current.id);
+  const signature = JSON.stringify([serial, shuffle, repeat, ids]);
+  if (!force && signature === preloadSignature && Date.now()-preloadSent < 10000) return;
+  preloadBusy = true;
+  try {
+    const songs = await Promise.all(ids.map(async (id) => queue.songs.get(id) || await api("/api/track/"+id)));
+    if (queue !== playingQueue || serial !== playSerial || version !== preloadVersion || !authenticated) return;
+    songs.forEach((song) => playingQueue.songs.set(song.id, song));
+    const result = await api("/api/prefetch", {client: preloadClient, current: current.id,
+      tracks: songs.map((song) => ({id: song.id, format: audioFormat(song)}))});
+    if (queue !== playingQueue || serial !== playSerial || version !== preloadVersion || !authenticated) return;
+    preloadSignature = signature;
+    preloadSent = Date.now();
+    const next = songs[0], state = result.tracks?.find((item) => item.id === next?.id);
+    if (standbySong && (standbySong.id !== next?.id || standbySong.format !== audioFormat(next))) discardStandby();
+    if (next && state?.state === "ready" && !standbySong) {
+      const format = audioFormat(next);
+      standbySong = {id: next.id, format};
+      standby.crossOrigin = connection?.crossOrigin() ? "anonymous" : null;
+      standby.preload = "auto";
+      standby.src = resource("/stream/"+next.id+(format === "mp3" ? "?format=mp3" : ""));
+      standby.load();
+    }
+  } catch (_) { /* Preparation errors stay quiet; normal playback retains retry/error handling. */ }
+  finally {
+    preloadBusy = false;
+    if (serial !== playSerial || version !== preloadVersion) prepareUpcoming();
+  }
+}
 
 try {
   shuffle = localStorage.getItem("ubuntunes-shuffle") === "true";
@@ -59,6 +120,7 @@ async function api(path, data) {
 }
 
 function lock(clearConnection = true) {
+  clearUpcoming();
   if (clearConnection) connection?.clear();
   authenticated = false;
   catalogRevision = null;
@@ -83,6 +145,9 @@ function lock(clearConnection = true) {
   $("login").hidden = false;
   $("connecting").hidden = true;
   $("password").value = "";
+  $("password-open").hidden = true;
+  if ($("password-dialog").open) $("password-dialog").close();
+  for (const id of ["current-password", "new-password", "repeat-password"]) $(id).value = "";
 }
 
 function failure(error) {
@@ -102,6 +167,12 @@ function applyTheme(theme) {
   transcodeMode = theme.transcode_mode || "auto";
   transcodeAvailable = theme.transcode_available === true;
   relayMode = theme.relay === true;
+  const ahead = theme.preload_enabled === true;
+  const depth = Math.max(1, Math.min(5, theme.preload_tracks || 2));
+  if (ahead !== preloadEnabled || depth !== preloadCount) {
+    preloadEnabled = ahead; preloadCount = depth;
+    clearUpcoming(); prepareUpcoming();
+  }
   if (relayMode && catalogRevision !== null && catalogRevision !== theme.catalog_revision && authenticated) {
     Promise.all([playlists(), loadTracks()]).catch(failure);
   }
@@ -167,8 +238,14 @@ async function enter(session) {
   authenticated = true;
   $("connecting").hidden = $("login").hidden = true;
   $("library").hidden = false;
-  $("logout").hidden = !session.login_required;
+  accountControls(session);
   await Promise.all([playlists(), loadTracks()]);
+}
+
+function accountControls(session) {
+  $("logout").hidden = !session.login_required;
+  $("password-open").hidden = !(session.login_required && session.password_change);
+  if ($("password-open").hidden && $("password-dialog").open) $("password-dialog").close();
 }
 
 async function connect() {
@@ -178,7 +255,7 @@ async function connect() {
     applyTheme(theme);
     if (session.authenticated) {
       connection?.signedIn(session);
-      $("logout").hidden = !session.login_required;
+      accountControls(session);
       if (!authenticated) await enter(session);
     } else if (authenticated || $("login").hidden) {
       lock();
@@ -365,20 +442,33 @@ function audioFormat(song) {
   return song.mime_type && typeof audio.canPlayType === "function" && audio.canPlayType(song.mime_type) ? "original" : "mp3";
 }
 
-async function startAudio(attempt, format) {
+async function startAudio(attempt, format, prepared = false) {
   if (relayRetryTimer) { clearTimeout(relayRetryTimer); relayRetryTimer = 0; }
   attempt.format = format;
   attempt.reportingError = false;
+  attempt.starting = true;
   audio.crossOrigin = connection?.crossOrigin() ? "anonymous" : null;
-  audio.src = resource("/stream/" + attempt.id + (format === "mp3" ? "?format=mp3" : ""));
-  if (format === "mp3") notice("Preparing compatible audio…");
+  if (!prepared) audio.src = resource("/stream/" + attempt.id + (format === "mp3" ? "?format=mp3" : ""));
+  if (prepared) loadedAudio();
+  else if (format === "mp3") notice("Preparing compatible audio…");
   else if (relayMode) notice("Preparing this song from your desktop…");
   try {
     await audio.play();
   } catch (error) {
     if (mediaAttempt !== attempt || attempt.format !== format || error.name === "AbortError") return;
+    if (error.name === "NotAllowedError" && prepared) {
+      // Some mobile browsers authorize playback per audio element. Reuse the
+      // original element if the buffered second one is not permitted to play.
+      audio.pause();
+      [audio, standby] = [standby, audio];
+      discardStandby();
+      audio.volume = Number($("volume").value);
+      return await startAudio(attempt, format);
+    }
     if (error.name === "NotAllowedError") notice("Tap Play to start audio on this device.");
     else mediaFailure(attempt, error.name === "NotSupportedError");
+  } finally {
+    attempt.starting = false;
   }
 }
 
@@ -448,6 +538,7 @@ function savePlaybackOptions() {
     localStorage.setItem("ubuntunes-repeat", repeat);
   } catch (_) { /* Keep the session choices when storage is disabled. */ }
   controls();
+  clearUpcoming(); prepareUpcoming();
 }
 
 async function loadQueueIds(playingQueue) {
@@ -458,6 +549,7 @@ async function loadQueueIds(playingQueue) {
     if (queue !== playingQueue || !authenticated) return false;
     playingQueue.model.setIds(result.ids);
     playingQueue.ready = true;
+    prepareUpcoming();
     return true;
   } catch (error) {
     if (queue === playingQueue) failure(error);
@@ -483,6 +575,14 @@ function playFrom(id) {
 async function playTrack(song) {
   const serial = ++playSerial;
   const changed = current?.id !== song.id;
+  const format = audioFormat(song);
+  const prepared = standbySong?.id === song.id && standbySong.format === format && standby.readyState >= 3;
+  if (prepared) {
+    audio.pause();
+    [audio, standby] = [standby, audio];
+    audio.volume = Number($("volume").value);
+  }
+  discardStandby();
   current = song;
   updateMediaMetadata(song);
   notice();
@@ -500,9 +600,10 @@ async function playTrack(song) {
   if (changed) loadLyrics(song);
   mediaAttempt = {serial, id: song.id, format: "original", reportingError: false};
   // Call play immediately from the user's click, including while FFmpeg prepares.
-  const playing = startAudio(mediaAttempt, audioFormat(song));
+  const playing = startAudio(mediaAttempt, format, prepared);
   controls();
   await playing;
+  prepareUpcoming();
 }
 
 async function advance(direction, automatic = false) {
@@ -515,7 +616,7 @@ async function advance(direction, automatic = false) {
   if (!queue.ready && !await loadQueueIds(playingQueue)) return;
   if (queue !== playingQueue) return;
   const target = queue.model.target(direction, automatic);
-  if (!target) return;
+  if (!target) { if (automatic) clearUpcoming(); return; }
   queue.loading = true;
   controls();
   try {
@@ -566,6 +667,7 @@ $("connection-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   try {
     if (!connection) throw new Error("Reload the web player to load its connection module.");
+    clearUpcoming();
     connection.change($("api-url").value);
     lock(false);
     notice();
@@ -641,33 +743,61 @@ audio.volume = Number($("volume").value);
 $("seek").addEventListener("input", () => {
   if (Number.isFinite(audio.duration)) audio.currentTime = Number($("seek").value);
 });
-audio.addEventListener("loadedmetadata", () => {
+function loadedAudio() {
   const seekable = Number.isFinite(audio.duration) && audio.duration > 0;
   $("seek").disabled = !seekable;
   $("seek").max = seekable ? String(audio.duration) : "1";
   $("length").textContent = time(audio.duration);
   if (current) updateMediaMetadata(current);
   updateMediaState(true);
-});
-audio.addEventListener("timeupdate", () => {
+}
+function onAudio(name, action) {
+  for (const element of [audio, standby]) element.addEventListener(name, () => { if (element === audio) action(); });
+}
+onAudio("loadedmetadata", loadedAudio);
+onAudio("timeupdate", () => {
   $("elapsed").textContent = time(audio.currentTime);
   $("seek").value = String(audio.currentTime);
   updateMediaState();
 });
-audio.addEventListener("play", controls);
-audio.addEventListener("pause", controls);
-audio.addEventListener("playing", () => {
+onAudio("play", controls);
+onAudio("pause", controls);
+onAudio("playing", () => {
   if (["Preparing compatible audio…", "Preparing this song from your desktop…"].includes($("notice").textContent)) notice();
   if (current) updateMediaMetadata(current);
   updateMediaState(true);
 });
-audio.addEventListener("seeked", () => updateMediaState(true));
-audio.addEventListener("ratechange", () => updateMediaState(true));
-audio.addEventListener("ended", () => advance(1, true));
-audio.addEventListener("error", () => {
+onAudio("seeked", () => updateMediaState(true));
+onAudio("ratechange", () => updateMediaState(true));
+onAudio("ended", () => advance(1, true));
+onAudio("error", () => {
   if (current) mediaFailure(mediaAttempt);
 });
 bindMediaActions();
 controls();
 connect();
 setInterval(connect, 15000);
+setInterval(() => prepareUpcoming(true), 5000);
+
+$("password-open").addEventListener("click", () => {
+  $("password-error").textContent = "";
+  $("password-dialog").showModal();
+});
+$("password-close").addEventListener("click", () => $("password-dialog").close());
+$("password-dialog").addEventListener("close", () => {
+  for (const id of ["current-password", "new-password", "repeat-password"]) $(id).value = "";
+});
+$("password-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if ($("new-password").value !== $("repeat-password").value) {
+    $("password-error").textContent = "The new passwords do not match.";
+    return;
+  }
+  $("password-save").disabled = true;
+  try {
+    await api("/api/password", {current_password: $("current-password").value, new_password: $("new-password").value});
+    lock();
+    notice("Password changed. Sign in with your new password.");
+  } catch (error) { $("password-error").textContent = error.message; }
+  finally { $("password-save").disabled = false; }
+});

@@ -57,19 +57,19 @@ class SettingsTests(Case):
     def test_conflicting_and_invalid_external_edits_are_preserved(self):
         self.settings.save()
         other = Settings(self.paths.settings)
-        other.data["accent"] = "pink"
+        other.data["accent"] = "blue"
         other.save()
         with self.assertRaisesRegex(ValueError, "another editor"):
             self.settings.save()
         self.settings.reload()
-        self.assertEqual(self.settings.data["accent"], "pink")
+        self.assertEqual(self.settings.data["accent"], "blue")
         self.paths.settings.write_text('{"theme":')
         with self.assertRaises(ValueError):
             self.settings.reload()
         with self.assertRaises(ValueError):
             self.settings.save()
         self.assertEqual(self.paths.settings.read_text(), '{"theme":')
-        self.assertEqual(self.settings.data["accent"], "pink")
+        self.assertEqual(self.settings.data["accent"], "blue")
 
     def test_validation_rejects_wrong_types_and_insecure_urls(self):
         for change in ({"theme": "grey"}, {"volume": True}, {"volume": float("nan")},

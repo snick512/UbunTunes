@@ -104,6 +104,8 @@ class Smoke(Application):
             assert form.fields["remote_transcode_cache_mb"][0].get_value_as_int() == 1024
             assert form.fields["remote_transcode_cache_days"][0].get_value_as_int() == 30
             assert not form.fields["relay_enabled"][0].get_active()
+            assert form.fields["remote_preload_enabled"][0].get_active()
+            assert form.fields["remote_preload_tracks"][0].get_value_as_int() == 2
             assert not form.fields["relay_upload_mp3"][0].get_active()
             form.fields["relay_upload_mp3"][0].set_active(True)
             assert not form.fields["relay_sync_liked"][0].get_active()

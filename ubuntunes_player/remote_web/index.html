@@ -15,6 +15,7 @@
   <header>
     <a class="wordmark" href="./">UbunTunes</a><span class="muted">Remote</span>
     <button id="connection-open" class="quiet" aria-haspopup="dialog">Connection</button>
+    <button id="password-open" class="quiet" aria-haspopup="dialog" hidden>Change password</button>
     <button id="logout" class="quiet" hidden>Sign out</button>
   </header>
   <p id="notice" class="notice" role="status" aria-live="polite" hidden></p>
@@ -73,7 +74,19 @@
       <input id="seek" aria-label="Seek in song" type="range" min="0" max="1" step="0.1" value="0" disabled>
       <span id="length">0:00</span></div>
     <audio id="audio" preload="metadata"></audio>
+    <audio id="audio-next" preload="auto"></audio>
   </footer>
+  <dialog id="password-dialog" aria-labelledby="password-heading">
+    <div class="lyrics-head"><div><h2 id="password-heading">Change password</h2></div>
+      <button id="password-close" class="quiet" aria-label="Close password settings">×</button></div>
+    <form id="password-form" class="connection-form">
+      <label for="current-password">Current password</label><input id="current-password" type="password" autocomplete="current-password" maxlength="1024" required>
+      <label for="new-password">New password</label><input id="new-password" type="password" autocomplete="new-password" maxlength="1024" required>
+      <label for="repeat-password">Repeat new password</label><input id="repeat-password" type="password" autocomplete="new-password" maxlength="1024" required>
+      <p class="muted">Changing your password signs out web-player sessions.</p>
+      <p id="password-error" role="alert"></p><button id="password-save" class="primary">Change password</button>
+    </form>
+  </dialog>
   <dialog id="connection-dialog" aria-labelledby="connection-heading">
     <div class="lyrics-head"><h2 id="connection-heading">Connect your library</h2>
       <button id="connection-close" class="quiet" aria-label="Close connection settings">×</button></div>

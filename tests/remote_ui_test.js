@@ -22,9 +22,9 @@ class Element {
     if (!this.listeners.has(name)) this.listeners.set(name, []);
     this.listeners.get(name).push(action);
   }
-  emit(name) { for (const action of this.listeners.get(name) || []) action({preventDefault() {}}); }
+  emit(name) { return Promise.all((this.listeners.get(name) || []).map((action) => action({preventDefault() {}}))); }
   setAttribute(name, value) { this.attributes.set(name, value); }
-  removeAttribute(name) { this.attributes.delete(name); }
+  removeAttribute(name) { this.attributes.delete(name); if (name === "src") this._src = ""; }
   replaceChildren(...items) { this.children = items; }
   showModal() { this.open = true; }
   close() { this.open = false; this.emit("close"); }
@@ -69,9 +69,9 @@ const URL = globalThis.URL || class {
 const routes = new Map();
 const theme = {bg: "#111418", panel: "#15191e", raised: "#1e242c", ink: "#edf2f5", muted: "#8e9aa8",
   line: "#29323c", accent: "#85edaf", font_size: 10.5, font_family: "", light: false, lyrics_enabled: true};
-async function fetch(path) {
+async function fetch(path, options = {}) {
   let result = path === "/api/theme" ? theme : {authenticated: false, login_required: true};
-  if (routes.has(path)) result = await routes.get(path)();
+  if (routes.has(path)) result = await routes.get(path)(options);
   return {ok: true, json: async () => result};
 }
 function assert(condition, message) { if (!condition) throw new Error(message); }
@@ -199,6 +199,67 @@ function assert(condition, message) { if (!condition) throw new Error(message); 
     "A new server must start at Library instead of retaining another server's playlist/search");
   assert(navigator.mediaSession.metadata === null && navigator.mediaSession.playbackState === "none",
     "Signing out must clear private phone metadata and artwork");
+  authenticated = true;
+  preloadEnabled = true;
+  preloadCount = 2;
+  transcodeMode = "original";
+  const warmSongs = [41, 42, 43].map((id) => ({id, title: "Song "+id, artist: "Band", album: "Album", mime_type: "audio/mpeg"}));
+  current = warmSongs[0];
+  queue = {model: new globalThis.UbunTunesQueue([41, 42, 43], 41, {shuffle: true}),
+    songs: new Map(warmSongs.map((song) => [song.id, song])), ready: true, loading: false};
+  audio.paused = false;
+  audio.ended = false;
+  routes.set("/api/prefetch", (options) => ({tracks: JSON.parse(options.body).tracks.map((song) => ({...song, state: "ready"}))}));
+  const expected = queue.model.peek(2)[0];
+  await prepareUpcoming(true);
+  assert(standbySong?.id === expected && standby.src === "/stream/"+expected,
+    "The next reserved Shuffle song must download into the standby audio element");
+  assert(queue.model.history.length === 1 && queue.model.played.size === 1, "Buffering must not record unplayed songs");
+  standby.readyState = 4;
+  standby.duration = 120;
+  const former = audio;
+  await advance(1, true);
+  assert(current.id === expected && audio !== former && !audio.paused,
+    "Automatic advance must reuse the already buffered song and its reserved shuffle order");
+  for (let i = 0; i < 20 && preloadBusy; i++) await Promise.resolve();
+  await prepareUpcoming(true);
+  for (let i = 0; i < 20 && preloadBusy; i++) await Promise.resolve();
+  if (standbySong) {
+    const permitted = audio, wanted = standbySong.id;
+    standby.readyState = 4;
+    const normalPlay = standby.play;
+    standby.play = () => { const error = new Error("Element needs a gesture"); error.name = "NotAllowedError"; return Promise.reject(error); };
+    await advance(1, true);
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    assert(audio === permitted && current.id === wanted && !audio.paused,
+      "A browser that disallows the second element must fall back to its previously authorized player");
+    standby.play = normalPlay;
+  }
+  lock();
+  assert(!standby.src && !standbySong, "Stopping a session must discard the extra audio buffer");
+  preloadEnabled = false;
+  authenticated = true;
+  routes.set("/api/session", () => ({authenticated: true, login_required: false, password_change: false}));
+  await connect();
+  assert($("password-open").hidden, "Password controls must remain hidden when login is disabled");
+  routes.set("/api/session", () => ({authenticated: true, login_required: true, password_change: true}));
+  await connect();
+  assert(!$("password-open").hidden, "An authenticated protected player must offer Change password");
+  $("password-open").emit("click");
+  $("current-password").value = "current secret";
+  $("new-password").value = "new secret";
+  $("repeat-password").value = "does not match";
+  await $("password-form").emit("submit");
+  assert($("password-error").textContent.includes("do not match"), "Password confirmation must be checked before sending");
+  routes.set("/api/password", (options) => {
+    const data = JSON.parse(options.body);
+    assert(data.current_password === "current secret" && data.new_password === "new secret", "Password changes must verify the current password");
+    return {ok: true};
+  });
+  $("repeat-password").value = "new secret";
+  await $("password-form").emit("submit");
+  assert(!authenticated && !$("password-dialog").open && !$("new-password").value && $("password-open").hidden,
+    "A password change must clear form secrets and require a fresh sign-in");
   if (typeof print === "function") print("Remote UI checks passed");
   else console.log("Remote UI checks passed");
 })().catch((error) => {

@@ -15,7 +15,10 @@
   <section id="admin-panel" hidden><h1>Storage and transfer limits</h1>
     <p id="admin-stats" class="muted"></p>
     <form id="admin-settings" class="connection-form admin-form">
-      <label>Uploaded media limit (MiB)<input name="storage_mb" type="number" min="64" max="1048576" required></label>
+      <label>Uploaded songs and artwork limit (GB)<input name="storage_gb" type="number" min="0.067108864" max="1099.511627776" step="any" inputmode="decimal" required></label>
+      <p class="muted">For example, 5 GB holds as many uploaded songs and covers as fit. Limits round down to the nearest MiB. Playing and prepared songs are protected.</p>
+      <label>When uploaded storage fills<select name="storage_policy"><option value="cycle">Replace oldest idle songs automatically</option><option value="pause">Pause background sync; allow playback requests to replace songs</option></select></label>
+      <label>Keep this much disk space free (MiB)<input name="disk_reserve_mb" type="number" min="8" max="1048576" required></label>
       <label>Uploaded media expiry (unused days; 0 keeps copies)<input name="source_expiry_days" type="number" min="0" max="3650" required></label>
       <label>Maximum audio upload (MiB)<input name="max_upload_mb" type="number" min="1" max="2048" required></label>
       <label>Parallel upload slots<input name="upload_slots" type="number" min="1" max="3" required></label>
@@ -34,6 +37,6 @@
     </form>
     <div class="playback-options"><button id="admin-refresh">Refresh usage</button>
       <button id="clear-uploaded">Clear idle uploaded copies</button><button id="clear-converted">Clear converted copies</button></div>
-    <p class="muted">The searchable catalog and desktop originals are retained. Full sync pauses when storage or daily transfer budgets are reached.</p>
+    <p class="muted">Oldest means earliest uploaded, even if recently played. Removing an upload keeps its searchable catalog entry and desktop original. Background sync sends each revision once; evicted songs upload again when requested. Converted audio has its own storage limit above, in addition to the uploaded-song limit. Daily transfer budgets still apply.</p>
   </section>
 </main></body></html>

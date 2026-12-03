@@ -96,6 +96,56 @@ Sync again requests an immediate retry without bypassing those limits. The
 desktop status confirms how many songs were queued. Settings shows connection
 status, current transfers and today's reserved/sent upload usage.
 
+## Prepare upcoming songs for seamless web playback
+
+**Settings → Remote → Seamless web playback** includes **Prepare upcoming songs
+automatically** and **Upcoming songs to prepare** (1–5, default 2). Preparation
+starts enabled. Update the desktop and relay together; re-export browser assets
+if you host the web player separately.
+
+While a song plays, the web player's Real Shuffle reserves its exact upcoming
+choices without recording them as played. The relay requests those audio uploads
+from the desktop before the current song ends, and prepares compatible audio in
+advance. The browser buffers the next reserved song in a second audio element
+and uses it for the next transition. Sequential playback, Previous/Next history
+and Repeat use the same preparation path. Browsing leaves the playing queue and
+its upcoming order intact.
+
+Current playback/manual requests take priority, followed by upcoming songs and
+then bulk library sync. These playback preparations can run outside the background
+sync window, and still share the desktop's daily quota, upload speed, file-size
+and server storage limits. The desktop and source drive must be available for
+uncached upcoming songs.
+
+Abandoned plans release their browser buffers and server preparation leases.
+Closed/disconnected players expire after 90 seconds. Newly generated temporary
+relay conversions are discarded after their last prepared/current playback
+lease is released; existing library uploads and earlier cached conversions keep
+following their configured storage limits. Desktop MP3 upload copies are removed
+after every attempt as described below. Uploads already underway may finish.
+
+Preloading reduces upload/conversion waits; it cannot guarantee sample-accurate
+gapless output, sufficient bandwidth or browser autoplay permission. Browsers may
+ignore preload hints. The player falls back to its authorized audio element when
+needed and keeps its existing retry/Play controls. See the
+[browser preload](https://developer.mozilla.org/en-US/docs/Web/API/HTMLMediaElement/preload)
+and [playback permission](https://developer.mozilla.org/en-US/docs/Web/API/HTMLMediaElement/play)
+references for platform behavior.
+
+## Change the listener password in the web player
+
+When listener login is enabled, sign in and choose **Change password** in the
+player header. Enter the current password and repeat the new password. The change
+updates the existing listener account; its username and owner/upload keys stay
+the same. Successful changes persist a salted hash in the private configuration,
+revoke listener sessions/media grants and return the browser to sign-in.
+
+The control is hidden when login is disabled, and the endpoint cannot enable
+password protection. Only the desktop Settings or owner administration page
+controls whether listener authentication is required. The local desktop web
+player also supports password changes through its settings file. Failed attempts
+are rate limited and conflicting configuration changes are preserved.
+
 ## Space-saving MP3 uploads
 
 In Settings → Remote, enable **Convert non-MP3 tracks to 192 kbps MP3 before
@@ -229,7 +279,7 @@ hosted HTTPS player needs an HTTPS reverse proxy to that desktop API.
 ## Server dashboard and storage
 
 Open `https://music.example.com/admin.html`, or the exported `admin.html`, and
-enter the separate `admin_key`. The dashboard configures uploaded-media storage,
+enter the separate `admin_key`. The dashboard configures uploaded-media storage in GB,
 unused-days expiry, maximum file size, upload slots, catalog limits, stream wait,
 converted cache size/expiry, audio mode, allowed origins and listener login. It
 also displays usage/catalog/upload counts and can clear idle uploaded copies or
@@ -239,6 +289,8 @@ storage. Changing listener credentials revokes existing listener sessions.
 | Server setting | Default |
 | --- | --- |
 | Uploaded originals/artwork | 10,240 MiB; no age expiry |
+| Storage policy | Replace oldest idle songs automatically |
+| Free-disk reserve | 256 MiB, configurable from 8 MiB |
 | Maximum audio upload | 128 MiB |
 | Concurrent uploads | 2 |
 | Catalog | 250,000 tracks; 128 MiB of catalog records |
@@ -247,13 +299,41 @@ storage. Changing listener credentials revokes existing listener sessions.
 | Audio mode | Compatible MP3, generated on request |
 | Converted cache | 1,024 MiB; expire after 30 unused days |
 
-Source and converted caches have separate limits. Requested audio can evict the
-least recently used idle originals/artwork. Full-library sync stops admitting
-new copies when storage is full, preserving previously uploaded copies; increase
-storage or clear copies to continue. Full sync does not make finite storage
-unlimited. The catalog stays complete after eviction. Active streams/conversions
-pin their files, and conversions are shared and limited to two workers. Restart
-cleanup removes abandoned upload parts; normal maintenance prunes expired copies.
+Set **Uploaded songs and artwork limit (GB)** to the space you want to retain.
+For example, **5 GB** fits as many uploaded tracks and covers as possible within
+5,000,000,000 bytes, rounded down to the nearest MiB (4,768 MiB). The default
+remains 10,240 MiB (about 10.74 GB). Source and converted caches have separate
+limits, so budget for both, databases and operating-system files on the drive.
+
+The default **Replace oldest idle songs automatically** policy makes room before
+every upload, including scheduled, favorite, manual and Real Shuffle preparation
+uploads. Age follows the audio upload time, so playing a track does not move it
+to the back of the eviction order. Its uploaded artwork is removed with it.
+The complete searchable catalog, playlists and desktop originals are retained.
+Selecting an evicted song requests another upload automatically. Songs already
+playing, being prepared or in conversion are pinned and cannot be removed. If
+all eligible space is pinned, uploads retry after it becomes available. An upload
+larger than the entire cap is rejected without deleting existing copies.
+
+**Keep this much disk space free** also reclaims idle uploads when the drive
+itself becomes short of space, even if the configured media cap has room.
+New remote conversions respect the same reserve and stop/remove partial output
+if free space becomes too low. Space reserved by simultaneous uploads counts
+toward admission. Lowering a cap trims idle copies immediately; pinned copies
+can remain above that cap until released. External programs can still consume
+disk space independently.
+
+Background library/favorites sync records successful revisions even after their
+copies are evicted. A one-time whole-library pass finishes after each revision
+has been sent once; it does not require the entire library to fit simultaneously.
+Continuous sync sends new/changed tracks without endlessly re-uploading recently
+evicted songs. New favorite marks, manual selections and playback requests can
+send an evicted revision again. Clearing uploaded copies also resets their sync
+receipts, allowing background uploads again. Daily quotas and schedules still
+apply. The optional **Pause background sync** policy preserves the earlier
+behavior at the storage cap; manual/playback uploads can still replace idle songs.
+Restart cleanup removes abandoned upload parts; normal maintenance prunes expired
+copies. Conversions are shared and limited to two workers.
 
 When desktop MP3 uploads are disabled, FFmpeg runs **on the remote server** after
 an original arrives. The first compatible playback waits for the upload and a
@@ -271,11 +351,27 @@ it cannot read catalog/admin/upload APIs and is revoked with its parent session.
 Avoid logging those URL query strings; the proxy example disables access logs.
 Static hosts must allow connections/media to the chosen API in any CSP they add.
 
-The server's SQLite catalog, queues and usage counters live in `data_dir` alongside
-managed media/cache folders. The JSON configuration remains the authority for
+The server separates searchable data into three SQLite files in `data_dir`:
+
+| SQLite file | Contents |
+| --- | --- |
+| `library.sqlite3` | Visible catalog, playlists, lyrics and catalog/profile metadata |
+| `relay-state.sqlite3` | Upload queue, sync receipts, managed-file index and usage counters |
+| `catalog-staging.sqlite3` | In-progress catalog snapshots |
+
+Existing single-file relay databases migrate automatically on upgrade, preserving
+catalog entries, queued uploads, publisher identity, usage and any staged import.
+Existing media timestamps seed the initial upload order; subsequent upload times
+are persisted independently of playback access. Relay connections use small
+512 KiB page caches per database and disk-backed temporary SQL work. Catalog
+cleanup streams rows, and eviction selects files in batches of 128 using SQLite
+indexes. SQLite pages are read as needed; the database files are not loaded into
+memory as a whole.
+
+The JSON configuration remains the authority for
 settings; bind/public URL and key rotation require a server restart. Back up the
-private config and data directory while stopped (or use a consistent SQLite
-backup). On the desktop, preserve `relay-state.json` beside `settings.json` along
+private config and data directory while stopped; a live backup must keep all three
+databases consistent. On the desktop, preserve `relay-state.json` beside `settings.json` along
 with the library database: it contains the stable publisher identity and budget.
 Also preserve `relay-upload.sqlite3` beside the desktop library database: it holds
 pending selections and the next scheduled batch/one-time pass. A different profile
@@ -296,9 +392,11 @@ profile, provision a separate empty relay/data directory and new credentials.
   restart it or save its audio settings to redetect the encoder.
 - **Large/slow upload fails at the proxy:** align its body limit with the server
   maximum and allow long request/read timeouts; disable upload request buffering.
-- **Storage full during full sync:** increase the source cap or clear idle copies;
-  the desktop retries limit failures periodically. Use Pause library sync before
-  clearing if you do not want background sync to upload those copies again.
+- **Storage limit reached:** use the default replacement policy for automatic
+  cycling. If all songs are pinned, wait for playback/preparation to release them;
+  check the file limit and free-disk reserve. The desktop retries storage failures.
+  Converted audio has its own budget. Use Pause library sync before clearing if
+  you do not want background sync to upload those copies again.
 
 This checkout supplies the server and static player. A domain, hosting, TLS and
 running service must be provided by the operator; no public UbunTunes service is
