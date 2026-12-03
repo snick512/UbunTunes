@@ -14,6 +14,13 @@ MySQL/MariaDB server is not part of the suite.
 
 Coverage includes:
 
+- Desktop reconnects and lost poll responses release abandoned upload claims
+  immediately, including over real loopback HTTP. Long desktop conversions renew
+  their leases without duplicate jobs; transfers already arriving at the server
+  remain protected during reconciliation. Tests check bounded/validated progress
+  reports, queued/converting/uploading/offline/error states, error backoffs, and
+  browser retries after a backoff expires. Cached audio that fails in the browser
+  reports a playback error, and failed status checks report the lost connection.
 - Oldest-upload-first cycling during background/manual playback preparation,
   pinned audio/artwork protection, immediate cap reductions, parallel upload
   reservations, free-disk reserve enforcement and rejection of impossible
@@ -407,7 +414,7 @@ display cannot be opened.
 
 ## Verification in this workspace
 
-The automated suite completed **258 tests: 257 passed, one intentional skip**,
+The automated suite completed **263 tests: 262 passed, one intentional skip**,
 including rolling relay storage, interrupted-upgrade recovery, tagged FLAC discovery, actual
 GStreamer playback through a silent sink, profile migration from an active WAL
 library, and staged installation/upgrade/uninstall checks. All twelve light/dark

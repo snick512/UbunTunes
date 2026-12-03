@@ -136,9 +136,10 @@ class RelayHandler(_Handler):
             track = self._track(match[2])
             state = self.server.store.status(track.id)
             if self.server.transcodes.contains(state["encoded_key"]):
-                state.update(state="ready", prefer_mp3=True)
+                state.update(state="ready", prefer_mp3=True, retryable=False, error="")
             elif match[1] == "prepare":
                 self.server.store.request(track.id)
+                state = self.server.store.status(track.id)
             elif state["state"] == "ready":
                 state["error"] = self.server.transcodes.error_for(track)
                 state["state"] = "error"
@@ -163,7 +164,7 @@ class RelayHandler(_Handler):
                 data = self._json_body()
                 if self.route == "/uplink/poll":
                     result = self.server.store.heartbeat(data.get("source"), data.get("full") is True, data.get("limit", 1),
-                        liked=data.get("liked") is True, starred=data.get("starred") is True)
+                        liked=data.get("liked") is True, starred=data.get("starred") is True, active=data.get("active"))
                 elif self.route == "/uplink/queue":
                     result = self.server.store.queue_tracks(data.get("source"), data.get("ids"))
                 elif self.route == "/uplink/catalog/begin":

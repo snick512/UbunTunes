@@ -87,6 +87,7 @@ class Publisher:
         self.executor = ThreadPoolExecutor(max_workers=options["relay_upload_workers"], thread_name_prefix="ubuntunes-upload")
         self.lock = threading.RLock()
         self.pending = {}
+        self.in_progress = {}
         self.digest = ""
         self.last_catalog = 0
         self.force_catalog = True
@@ -130,6 +131,16 @@ class Publisher:
                 "online_lyrics": self.options["online_lyrics"],
                 "remote_preload_enabled": self.options["remote_preload_enabled"], "remote_preload_tracks": self.options["remote_preload_tracks"]}
 
+    def active_uploads(self):
+        with self.lock:
+            return [{"id": key[0], "kind": key[1], "revision": key[2],
+                     **self.in_progress.get(key, {"phase": "preparing", "bytes": 0, "total": 0})}
+                    for key, future in self.pending.items() if not future.done()]
+
+    def _progress(self, job, phase, sent=0, total=0):
+        with self.lock:
+            self.in_progress[(job["id"], job["kind"], job["revision"])] = {"phase": phase, "bytes": sent, "total": total}
+
     def sync_catalog(self):
         with Database(self.paths.database, read_only=True) as db:
             fields = ("id", "path", "title", "artist", "album_artist", "album", "genre", "year", "track_no", "disc_no",
@@ -142,7 +153,7 @@ class Publisher:
             playlists = [{**item, "tracks": db.ids(Query("playlist", playlist=item["id"]))} for item in db.playlists()]
         theme = self._theme()
         snapshot = digest((records, playlists, theme))
-        hello = self.transport.json("/uplink/poll", {"source": self.source, "limit": 0})
+        hello = self.transport.json("/uplink/poll", {"source": self.source, "limit": 0, "active": self.active_uploads()})
         self.caps = hello
         if (self.options["relay_sync_liked"] or self.options["relay_sync_starred"]) and hello.get("favorite_sync") is not True:
             raise RelayError("Update the remote UbunTunes server to enable automatic Liked/Starred syncing.", 409)
@@ -218,11 +229,15 @@ class Publisher:
             if revision != job["revision"]:
                 self.force_catalog = True
                 raise RelayError("The catalog changed. Synchronizing the current metadata before retrying.", 409)
+            converting = job["kind"] == "audio" and self.options["relay_upload_mp3"] and Path(track.path).suffix.lower() != ".mp3"
+            self._progress(job, "transcoding" if converting else "preparing")
             with self._payload(track, job["kind"]) as (handle, size, audio_format):
                 day = self.budget.reserve(size, self.options["relay_daily_mb"])
                 charged = size
-                def before_chunk(length, _):
+                self._progress(job, "uploading", total=size)
+                def before_chunk(length, position):
                     self.budget.throttle(length, self.options["relay_upload_kbps"], self.cancel)
+                    self._progress(job, "uploading", position, size)
                 rate = self.options["relay_upload_kbps"]
                 chunk_size = min(65536, max(1024, rate*1024)) if rate else 65536
                 class Chunked:
@@ -256,6 +271,7 @@ class Publisher:
         self._send_selected()
         with self.lock:
             self.pending = {key: future for key, future in self.pending.items() if not future.done()}
+            self.in_progress = {key: info for key, info in self.in_progress.items() if key in self.pending}
             slots = max(0, self.options["relay_upload_workers"]-len(self.pending))
         now = self.clock()
         in_window = window_open(self.options, datetime.fromtimestamp(now).astimezone())
@@ -266,7 +282,7 @@ class Publisher:
         ready = in_window and (not interval or now >= next_batch)
         response = self.transport.json("/uplink/poll", {"source": self.source, "limit": slots,
             "full": bool(all_tracks and ready), "liked": self.options["relay_sync_liked"] and ready,
-            "starred": self.options["relay_sync_starred"] and ready})
+            "starred": self.options["relay_sync_starred"] and ready, "active": self.active_uploads()})
         self.caps = response
         if response.get("catalog_digest") != self.digest:
             self.force_catalog = True

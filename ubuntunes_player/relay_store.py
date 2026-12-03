@@ -39,6 +39,8 @@ class RelayStore:
         self.reserved = 0
         self.active_uploads = 0
         self.temporary_uploads = set()
+        self.receiving = {}
+        self.desktop_jobs = {}
         self._recover_files()
 
     @contextmanager
@@ -213,11 +215,38 @@ class RelayStore:
             self.changed.notify_all()
         return {"ok": True, "queued": len(set(ids))}
 
-    def heartbeat(self, source, full=False, limit=1, *, liked=False, starred=False):
+    def heartbeat(self, source, full=False, limit=1, *, liked=False, starred=False, active=None):
+        running = None
+        if active is not None:
+            if not isinstance(active, list) or len(active) > 3:
+                raise StoreError("Report at most three active desktop uploads.")
+            running = {}
+            for job in active:
+                if (not isinstance(job, dict) or type(job.get("id")) is not int or job["id"] < 1
+                        or job.get("kind") not in KINDS or not isinstance(job.get("revision"), str)
+                        or not HASH.fullmatch(job["revision"]) or job.get("phase") not in ("preparing", "transcoding", "uploading")
+                        or any(type(job.get(key, 0)) is not int or not 0 <= job.get(key, 0) <= 2**63-1 for key in ("bytes", "total"))
+                        or job.get("bytes", 0) > job.get("total", 0)):
+                    raise StoreError("Invalid active desktop upload.")
+                key = job["id"], job["kind"], job["revision"]
+                if key in running:
+                    raise StoreError("Duplicate active desktop upload.")
+                running[key] = {name: job.get(name, 0) for name in ("phase", "bytes", "total")}
         with self.changed, self.db() as db, db:
             self._publisher(db, source)
-            active = db.execute("SELECT COUNT(*) FROM relay_state.relay_requests WHERE status='uploading' AND lease_until>?", (time.time(),)).fetchone()[0]
-            limit = min(max(int(limit), 0), max(0, self.settings["upload_slots"]-active))
+            now = time.time()
+            self._set(db, "last_poll", now)
+            if running is not None:
+                self.desktop_jobs = running
+                for row in db.execute("SELECT track_id,kind,revision FROM relay_state.relay_requests WHERE status='uploading'"):
+                    # A claim is not a transfer. Recover lost poll responses and
+                    # desktop restarts, while retaining real uploads/conversions.
+                    retained = tuple(row) in running or tuple(row) in self.receiving
+                    db.execute("UPDATE relay_state.relay_requests SET status=?,lease_until=? "
+                               "WHERE track_id=? AND kind=? AND revision=?",
+                               ("uploading" if retained else "queued", now+300 if retained else 0, *row))
+            occupied = db.execute("SELECT COUNT(*) FROM relay_state.relay_requests WHERE status='uploading' AND lease_until>?", (now,)).fetchone()[0]
+            limit = min(max(int(limit), 0), max(0, self.settings["upload_slots"]-occupied))
             eligible = "(? OR (? AND t.liked<>0) OR (? AND t.starred<>0))"
             filters = (bool(full), bool(liked), bool(starred))
             if (full or liked or starred) and limit:
@@ -229,7 +258,6 @@ class RelayStore:
                                       "AND "+eligible+" AND (r.track_id IS NULL OR r.retry_at<=?) ORDER BY c.id LIMIT 100",
                                       (*filters, time.time())).fetchall():
                     self._enqueue(db, row[0], "audio", 1)
-            now = time.time()
             rows = db.execute("SELECT r.* FROM relay_state.relay_requests r JOIN tracks t ON t.id=r.track_id "
                               "WHERE (r.status IN ('queued','error') OR (r.status='uploading' AND r.lease_until<?)) "
                               "AND r.retry_at<=? AND (r.priority<>1 OR "+eligible+") "
@@ -262,13 +290,37 @@ class RelayStore:
         with self.lock, self.db() as db:
             record, _, key = self._record(db, track_id)
             ready = self._regular(self._paths(record)[0])
-            online = time.time()-float(self._meta(db, "last_seen", "0")) < 30
+            now = time.time()
+            online = now-float(self._meta(db, "last_poll", "0")) < 30
             request = db.execute("SELECT status,error,retry_at FROM relay_state.relay_requests WHERE track_id=? AND kind='audio'", (track_id,)).fetchone()
-            state = "ready" if ready else ("offline" if not online else (request[0] if request else "waiting"))
-            message = (request[1] if request and request[0] == "error" else
-                       ("Waiting for your desktop. Keep UbunTunes open to send this song." if not online else "Preparing this song from your desktop…"))
-            retry = max(1, int(request[2]-time.time())) if request and request[0] == "error" else 0
-            return {"state": state, "error": message, "retry_after": retry, "encoded_key": key}
+            identity = track_id, "audio", record["revision"]
+            online = online or identity in self.receiving
+            progress = self.receiving.get(identity) or self.desktop_jobs.get(identity, {})
+            sent, total = progress.get("bytes", 0), progress.get("total", 0)
+            retry = 0
+            if ready:
+                state, message = "ready", ""
+            elif request and request[0] == "error":
+                state, message = "error", request[1]
+                retry = max(0, int(request[2]-now+.999))
+            elif identity in self.receiving or (online and progress.get("phase") == "uploading"):
+                state, message = "uploading", "Uploading this song from your desktop…"
+                if total:
+                    message += f" {min(100, int(sent*100/total))}%"
+            elif not online:
+                state, message = "offline", "The desktop uploader is offline. Open UbunTunes and check Remote library sync."
+            elif progress.get("phase") == "transcoding":
+                state, message = "transcoding", "Converting this song to 192 kbps MP3 on your desktop…"
+            elif progress.get("phase") == "preparing":
+                state, message = "preparing", "The desktop is reading this song for upload…"
+            elif request and request[0] == "uploading":
+                state, message = "assigned", "Waiting for the desktop uploader to start this song…"
+            elif request:
+                state, message = "queued", "This song is queued for the desktop uploader…"
+            else:
+                state, message = "waiting", "Choose Play to request this song from your desktop."
+            return {"state": state, "error": message, "retry_after": retry, "encoded_key": key,
+                    "bytes": sent, "total": total, "desktop_online": online, "retryable": not ready}
 
     @contextmanager
     def lease(self, track_id, kind, cancel, authorize, priority=0):
@@ -496,6 +548,7 @@ class RelayStore:
                 descriptor, temporary = tempfile.mkstemp(prefix=".upload-", dir=parent)
                 temporary_name = temporary
                 self.temporary_uploads.add(temporary)
+                self.receiving[(track_id, kind, revision)] = {"bytes": 0, "total": length}
             remaining, touched = length, 0
             with os.fdopen(descriptor, "wb") as output:
                 while remaining:
@@ -506,6 +559,8 @@ class RelayStore:
                         raise StoreError("The upload was interrupted. The desktop will retry it.", 400)
                     output.write(block)
                     remaining -= len(block)
+                    with self.lock:
+                        self.receiving[(track_id, kind, revision)]["bytes"] = length-remaining
                     if time.monotonic()-touched > 5:
                         with self.db() as db, db:
                             self._set(db, "last_seen", time.time())
@@ -562,6 +617,7 @@ class RelayStore:
                     self.reserved -= length
                     self.active_uploads -= 1
                     self.temporary_uploads.discard(temporary_name)
+                    self.receiving.pop((track_id, kind, revision), None)
                     if not received:
                         db.execute("UPDATE relay_state.relay_requests SET status='queued',lease_until=0 WHERE track_id=? AND kind=? "
                                    "AND revision=? AND status='uploading'", (track_id, kind, revision))

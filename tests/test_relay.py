@@ -1,5 +1,6 @@
 """Exercise the relay API and publisher with memory transports and loopback TCP."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime
 from http.client import HTTPConnection, HTTPResponse
@@ -178,6 +179,12 @@ class RelayTests(RelayCase):
             self.assertEqual(fields["Content-Type"], "audio/mpeg")
             self.store.prune(clear=True)
             self.assertEqual(self.store.statistics()["uploaded"], 0)
+            for endpoint in ("prepare", "stream-error"):
+                code, _, state = self.request(f"/api/{endpoint}/{song.id}", key=login["token"])
+                self.assertEqual(code, 200)
+                self.assertEqual(json.loads(state)["state"], "ready")
+                self.assertFalse(json.loads(state)["retryable"], "A cached song must not loop through upload retries after a browser playback failure")
+                self.assertEqual(json.loads(state)["error"], "")
             uploads = self.transport.uploads
             status, _, again = self.request(f"/stream/{song.id}?format=mp3&media={login['media_token']}")
             self.assertEqual((status, again), (200, encoded))
@@ -559,6 +566,115 @@ class RelayTests(RelayCase):
         jobs = self.store.heartbeat(self.publisher.source)["jobs"]
         self.assertEqual([item["id"] for item in jobs], [song.id])
 
+    def test_restarted_desktop_recovers_abandoned_upload_reservations_immediately(self):
+        song = self.track("Abandoned upload")
+        self.publisher.sync_catalog()
+        self.store.request(song.id)
+        self.config["upload_slots"] = 1
+        assigned = self.store.heartbeat(self.publisher.source)["jobs"]
+        self.assertEqual([job["id"] for job in assigned], [song.id])
+        # The former desktop exited after claiming the job, before sending bytes.
+        self.publisher.tick()
+        self.drain()
+        self.assertEqual(self.store.statistics()["uploaded"], 1,
+                         "A reconnected desktop must not wait five minutes for an abandoned lease")
+
+    def test_long_desktop_conversion_renews_its_lease_without_duplicate_jobs(self):
+        song = self.track("Slow conversion")
+        self.publisher.sync_catalog()
+        self.publisher.options["relay_upload_mp3"] = True
+        self.config["upload_slots"] = 1
+        self.store.request(song.id)
+        started, release = threading.Event(), threading.Event()
+        @contextmanager
+        def slow_payload(track, kind):
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError("Slow conversion fixture did not release")
+            with Path(track.path).open("rb") as handle:
+                yield handle, track.size, "original"
+        with patch.object(self.publisher, "_payload", slow_payload):
+            try:
+                self.publisher.tick()
+                self.assertTrue(started.wait(2))
+                with self.store.db() as db, db:
+                    db.execute("UPDATE relay_requests SET lease_until=0")
+                self.publisher.tick()
+                state = self.store.status(song.id)
+                self.assertEqual(state["state"], "transcoding")
+                self.assertIn("192 kbps", state["error"])
+                self.assertTrue(state["desktop_online"])
+                self.assertEqual(self.store.heartbeat(self.publisher.source)["jobs"], [])
+                with self.store.db() as db:
+                    self.assertGreater(db.execute("SELECT lease_until FROM relay_requests").fetchone()[0], time.time())
+            finally:
+                release.set()
+                self.drain()
+        self.assertEqual(self.store.statistics()["uploaded"], 1)
+
+    def test_reconciliation_protects_a_transfer_already_arriving_at_the_server(self):
+        song = self.track("Transfer in progress")
+        self.publisher.sync_catalog()
+        self.store.request(song.id)
+        self.config["upload_slots"] = 1
+        job = self.store.heartbeat(self.publisher.source)["jobs"][0]
+        started, release = threading.Event(), threading.Event()
+        class Slow(io.BytesIO):
+            def read(self, size):
+                started.set()
+                if not release.wait(5):
+                    raise TimeoutError("Incoming upload fixture did not release")
+                return super().read(size)
+        with ThreadPoolExecutor(max_workers=1) as uploads:
+            receiving = uploads.submit(self.store.receive, song.id, "audio", job["revision"],
+                                       Slow(Path(song.path).read_bytes()), song.size)
+            try:
+                self.assertTrue(started.wait(2))
+                self.assertEqual(self.store.heartbeat(self.publisher.source, active=[])["jobs"], [])
+                state = self.store.status(song.id)
+                self.assertEqual((state["state"], state["total"]), ("uploading", song.size))
+            finally:
+                release.set()
+            self.assertTrue(receiving.result(timeout=5)["ok"])
+        self.assertEqual(self.store.receiving, {})
+
+    def test_upload_status_distinguishes_actual_progress_errors_and_a_missing_uploader(self):
+        song = self.track("Honest upload status")
+        self.publisher.sync_catalog()
+        login, _ = self.login()
+        code, _, body = self.request(f"/api/prepare/{song.id}", key=login["token"])
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["state"], "queued", "Report state after the song has been enqueued")
+        job = self.store.heartbeat(self.publisher.source)["jobs"][0]
+        self.store.heartbeat(self.publisher.source, limit=0,
+            active=[{**job, "phase": "uploading", "bytes": 25, "total": 100}])
+        state = self.store.status(song.id)
+        self.assertEqual(state["state"], "uploading")
+        self.assertIn("25%", state["error"])
+        self.store.report(song.id, "audio", job["revision"], "The daily upload quota was reached", retry=60)
+        state = self.store.status(song.id)
+        self.assertEqual(state["state"], "error")
+        self.assertIn("quota", state["error"])
+        self.assertGreater(state["retry_after"], 0)
+        with self.store.db() as db, db:
+            db.execute("DELETE FROM relay_requests")
+            self.store._set(db, "last_poll", time.time()-100)
+            self.store._set(db, "last_seen", time.time())
+        state = self.store.status(song.id)
+        self.assertEqual(state["state"], "offline", "Metadata updates alone do not prove an uploader is polling")
+        self.assertFalse(state["desktop_online"])
+
+    def test_active_upload_reports_are_bounded_and_validated(self):
+        song = self.track()
+        self.publisher.sync_catalog()
+        job = {"id": song.id, "kind": "audio", "revision": catalog_record(song)["revision"], "phase": "preparing"}
+        for active in (True, [job]*4, [job, job], [{**job, "phase": "unknown"}],
+                       [{**job, "bytes": 2, "total": 1}], [{**job, "bytes": True}], [{**job, "revision": "bad"}]):
+            with self.subTest(active=active):
+                code, _, _ = self.request("/uplink/poll", method="POST", key=self.config["upload_key"],
+                    data={"source": self.publisher.source, "active": active})
+                self.assertEqual(code, 400)
+
     def test_global_upload_slots_and_pause_policy_preserve_previous_copies(self):
         songs = [self.track("song"+str(index)) for index in range(8)]
         self.publisher.sync_catalog()
@@ -704,6 +820,8 @@ class RelayTests(RelayCase):
             while service.store.statistics()["pending"] == 0 and time.monotonic() < deadline:
                 with service.store.changed:
                     service.store.changed.wait(.02)
+            abandoned = self.publisher.transport.json("/uplink/poll", {"source": self.publisher.source, "limit": 1})
+            self.assertEqual([job["id"] for job in abandoned["jobs"]], [song.id])
             self.publisher.tick()
             self.drain()
             code, headers, body = playing.result(timeout=10)

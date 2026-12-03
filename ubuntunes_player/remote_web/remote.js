@@ -484,8 +484,8 @@ async function mediaFailure(attempt, unsupported = false) {
   try {
     const result = await api("/api/stream-error/" + attempt.id);
     if (mediaAttempt === attempt) {
-      notice(result.error);
-      if (relayMode && (["offline", "queued", "uploading", "waiting"].includes(result.state) || result.retry_after > 0)) {
+      notice(result.error || "The song is ready, but this browser could not play its audio. Tap Play to retry.");
+      if (relayMode && (["offline", "queued", "assigned", "preparing", "transcoding", "uploading", "waiting"].includes(result.state) || result.retryable === true || result.retry_after > 0)) {
         waitForRelay(attempt, result.retry_after*1000);
       }
       else if (result.prefer_mp3 && attempt.format !== "mp3") startAudio(attempt, "mp3");
@@ -506,12 +506,15 @@ function waitForRelay(attempt, delay = 4000) {
       if (result.state === "ready") startAudio(attempt, result.prefer_mp3 ? "mp3" : attempt.format);
       else {
         notice(result.error);
-        if (result.state !== "error" || result.retry_after > 0) waitForRelay(attempt, result.retry_after*1000);
+        if (result.state !== "error" || result.retryable === true || result.retry_after > 0) waitForRelay(attempt, result.retry_after*1000);
       }
     } catch (error) {
       if (mediaAttempt === attempt) {
         if (error.status === 401) failure(error);
-        else waitForRelay(attempt);
+        else {
+          notice(error.status ? error.message : "Cannot reach the relay to check this upload. Retrying…");
+          waitForRelay(attempt);
+        }
       }
     }
   }, Math.max(4000, Math.min(delay || 4000, 60000)));

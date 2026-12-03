@@ -175,13 +175,26 @@ function assert(condition, message) { if (!condition) throw new Error(message); 
   await fireTimer(relayRetryTimer);
   assert(relayRetryTimer && timers.size === 1 && $("notice").textContent === "Uploading",
     "Pending uploads must continue polling quietly without starting duplicate timers");
+  routes.set("/api/prepare/9", () => ({state: "transcoding", error: "Converting on desktop"}));
+  await fireTimer(relayRetryTimer);
+  assert(relayRetryTimer && $("notice").textContent === "Converting on desktop", "Show conversion separately from upload waiting");
   routes.set("/api/prepare/9", () => ({state: "error", error: "Daily budget reached", retry_after: 3600}));
   await fireTimer(relayRetryTimer);
   assert(relayRetryTimer && timers.size === 1, "A deferred upload must resume checking after its backoff");
+  routes.set("/api/prepare/9", () => ({state: "error", error: "Retrying upload", retry_after: 0, retryable: true}));
+  await fireTimer(relayRetryTimer);
+  assert(relayRetryTimer, "An expired upload backoff must still retry without another click");
+  routes.set("/api/prepare/9", () => { throw new Error("Offline relay fixture"); });
+  await fireTimer(relayRetryTimer);
+  assert(relayRetryTimer && $("notice").textContent.includes("Cannot reach the relay"), "Failed status checks must report the lost connection");
   routes.set("/api/prepare/9", () => ({state: "ready", prefer_mp3: true}));
   await fireTimer(relayRetryTimer);
   assert(!relayRetryTimer && audio.src === "/stream/9?format=mp3" && !audio.paused,
     "A completed desktop upload must resume the selected song automatically");
+  routes.set("/api/stream-error/9", () => ({state: "ready", prefer_mp3: true, error: ""}));
+  await mediaFailure(mediaAttempt);
+  assert(!$("notice").hidden && $("notice").textContent.includes("browser could not play"),
+    "A failed browser stream must not appear successful merely because the relay has a cached song");
   const savedPlaylists = playlists, savedLoadTracks = loadTracks;
   let refreshes = 0;
   playlists = loadTracks = async () => { refreshes++; };

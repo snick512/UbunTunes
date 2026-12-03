@@ -380,6 +380,16 @@ profile, provision a separate empty relay/data directory and new credentials.
 
 ## Troubleshooting
 
+- **Repeated waiting/preparing after a reconnect:** update and restart both the
+  desktop and Python relay, then refresh the browser. Re-export/redeploy the
+  public assets if the web player is hosted separately. Desktop polls now report
+  their active conversions/transfers, renew those reservations, and immediately
+  release abandoned claims after a restart or lost response. A catalog/healthy
+  web page alone does not confirm a desktop uploader is working. The player
+  distinguishes queued, assigned, desktop conversion, uploading (with progress),
+  offline and failed uploads. Quota/file/connection errors remain visible while
+  eligible uploads retry. A browser playback failure of an already cached song
+  is reported as a playback problem instead of starting another upload loop.
 - **Catalog visible, song waiting:** keep the desktop and source drive available;
   inspect relay status in Settings for size/daily limits. The browser retries a
   queued/offline upload automatically, including deferred upload errors. Tap Play
