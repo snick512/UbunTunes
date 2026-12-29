@@ -2,6 +2,8 @@
 
 **Real Shuffle. Real play. Your entire music library.**
 
+[UbunTunes website](https://ubuncast.org/Tunes/) · [UbunCast](https://ubuncast.org/) · [UbunCast Wiki](https://ubuncast.org/wiki/)
+
 A native Linux music player for people who want to hear their music — not the same handful of songs over and over again.
 
 UbunTunes puts your own collection first. Rediscover forgotten tracks, explore complete albums, and listen on your computer or through your phone's browser. No subscription, no required online account, and no recommendation feed deciding what you should hear next.
